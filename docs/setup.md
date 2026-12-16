@@ -1,0 +1,28 @@
+# One-time setup
+
+Free, about 10 minutes. You only do this once.
+
+> **Using the desktop app?** You don't need to follow these steps by hand. On first launch a welcome tour has a button
+> for every Google page you need, finds the `client_secret` file you download, imports it, and starts the sign-in.
+> Reopen it from **Setup → Guided setup** or **Settings → Replay welcome tour**.
+
+1. Install dependencies: `pip install -r requirements.txt`
+2. Create a free Google Cloud project: <https://console.cloud.google.com/>
+3. Enable the YouTube Data API: <https://console.cloud.google.com/apis/library/youtube.googleapis.com> → **Enable**
+4. **OAuth consent screen:** choose **External**, add an app name and your email, and add yourself under **Test users**.
+5. **Credentials → Create Credentials → OAuth client ID → Desktop app.** Download the JSON and save it as
+   `secrets/client_secret.json`.
+6. Run `python yt_chrono_archive.py doctor`. It checks everything and tells you what is missing.
+
+Google shows an "app isn't verified" warning for your own private project: click **Advanced → Go to (app name)**.
+`apply` asks once for the **write** permission; dry runs only ever use the read-only one.
+
+## Troubleshooting
+
+- **Sign-in stops working after about a week.** Google expires sign-ins of apps left in *Testing* status after
+  7 days. Run `python yt_chrono_archive.py auth` again.
+- **`400 manualSortRequired`.** Open the playlist on youtube.com, use the sort dropdown and choose **Manual**.
+  The API can't change this setting. Plain appends at the end don't need it.
+- **Quota exceeded.** The daily limit is 10,000 units (about 200 writes) and resets at midnight Pacific Time. Run
+  `apply` again later; it continues where it stopped.
+- **A leaked credential.** Revoke the app at <https://myaccount.google.com/permissions> and create a new client secret.
