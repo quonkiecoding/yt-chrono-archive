@@ -11,13 +11,15 @@ What it gives you
   * Review      - videos without a usable date, with one-click date suggestions saved as overrides
   * Console     - live log of whatever is running, progress bar, counters and a safe Stop button
   * Reports     - the dry-run / final reports rendered in-app, plus quick access to every data file
+  * Upload      - upload a folder of videos 15 at a time (up to a daily cap of 100), then move each finished file into an
+                  "uploaded" sub-folder. Scan first (nothing is sent), then approve. Needs a channel with full feature access
   * Setup       - health check, Google sign-in, drag-and-drop your client_secret.json onto the window
   * Settings    - playlist name, privacy filter, quota, folders, dark / light theme, live hue sliders for accent + background colour
 
 Safety is unchanged: the GUI runs the engine's own commands, so a sync is always a read-only dry run and
 changing your playlist always needs your explicit approval of the plan (code shown in the approval dialog).
 
-Shortcuts:  Ctrl+1..7 pages   Ctrl+R sync   F5 refresh   Ctrl+F search playlist   Ctrl+T toggle theme
+Shortcuts:  Ctrl+1..9 pages   Ctrl+R sync   F5 refresh   Ctrl+F search playlist   Ctrl+T toggle theme
 """
 from __future__ import annotations
 
@@ -506,6 +508,10 @@ def draw_icon(p: QPainter, name: str, rect: QRectF, color, width: float = 1.9) -
     elif name == "refresh":
         p.drawArc(QRectF(4.5, 4.5, 15, 15), 60 * 16, 270 * 16)
         poly([(17, 2.5), (19.8, 7.5), (14, 7.6)], fill=True)
+    elif name == "upload":
+        p.drawLine(P(12, 16), P(12, 4.5))
+        poly([(7, 9), (12, 4), (17, 9)])
+        p.drawLine(P(5, 20), P(19, 20))
     elif name == "download":
         p.drawLine(P(12, 4), P(12, 15))
         poly([(7, 11), (12, 16), (17, 11)])
@@ -1339,7 +1345,10 @@ DEFAULTS = dict(theme="dark", data_dir=str(HERE / "data"), secrets_dir=str(HERE 
                 playlist_title=engine.DEFAULT_TITLE, playlist_privacy="private", use_playlist="", title_sort="natural",
                 only_privacy=["private", "unlisted", "public"], remove_duplicates=False, write_delay=0.5,
                 daily_quota=engine.DEFAULT_DAILY_QUOTA, open_browser=True, delimiter="comma", verbose=False,
-                confetti=True, onboarded=False, **COLOR_DEFAULTS)
+                confetti=True, onboarded=False,
+                upload_folder="", upload_privacy="private", upload_kids="default", upload_batch=engine.UPLOAD_BATCH_SIZE,
+                upload_daily=engine.UPLOAD_DAILY_LIMIT, upload_pause=int(engine.UPLOAD_BATCH_PAUSE), upload_fix_dates=True,
+                **COLOR_DEFAULTS)
 
 
 class GuiSettings(dict):
@@ -1444,6 +1453,7 @@ class Snapshot:
         self.waiting = self.ops
         q = self.state.get("quota") or {}
         self.quota_used = q.get("units", 0) if q.get("day") == engine.pacific_day() else 0
+        self._load_upload(st)
         if not plan:
             self.status = ("Not scanned yet", "muted")
         elif fresh and not ver.get("consistent", True):
@@ -1452,6 +1462,39 @@ class Snapshot:
             self.status = (f"{self.waiting} waiting to apply", "amber")
         else:
             self.status = ("Playlist in sync", "green")
+
+    def _load_upload(self, st) -> None:
+        """What the Upload page shows: the plan from `upload-scan`, merged with what `upload` has done since."""
+        self.up_plan = self._json(st.upload_plan) or {}
+        state = self._json(st.upload_state) or {}
+        self.up_plan_id = self.up_plan.get("plan_id", "")
+        count = state.get("count") or {}
+        self.up_today = int(count.get("attempts", 0)) if count.get("day") == engine.pacific_day() else 0
+        done, bad = state.get("uploaded") or {}, state.get("failed") or {}
+        self.up_total, self.up_blocked = len(done), engine.parse_blocked(state.get("blocked_until", ""))
+        self.up_runs = state.get("runs") or []
+        self.up_rows, folder = [], Path(self.up_plan.get("folder", "") or ".")
+        waiting = failed = 0
+        for f in self.up_plan.get("files", []):
+            sig = engine.file_signature(f["name"], int(f["size"]), int(f["mtime_ns"]))
+            path, note = folder / f["name"], f.get("warning", "")
+            if sig in done:
+                status = "Uploaded"
+                note = "https://youtu.be/" + str(done[sig].get("video_id", ""))
+            elif sig in bad:
+                status, note, failed = "Failed", str(bad[sig]), failed + 1
+            elif not path.is_file():
+                status = "Missing"
+            else:
+                try:
+                    info = path.stat()
+                    changed = info.st_size != int(f["size"]) or info.st_mtime_ns != int(f["mtime_ns"])
+                except OSError:
+                    changed = True
+                status = "Changed" if changed else "Waiting"
+                waiting += 0 if changed else 1
+            self.up_rows.append(dict(date=f.get("date", ""), title=f["title"], size=int(f["size"]), status=status, note=note))
+        self.up_waiting, self.up_failed = waiting, failed
 
     @staticmethod
     def _json(path: Path):
@@ -1527,7 +1570,7 @@ class Job(QThread):
 
         for name in ("get_my_channel", "list_upload_refs", "get_video_details", "list_my_playlists", "list_playlist_items",
                      "list_playlist_items_patient", "create_playlist", "insert_playlist_item", "move_playlist_item",
-                     "delete_playlist_item"):
+                     "delete_playlist_item", "upload_video"):
             orig = getattr(gw, name, None)
             if orig is not None:
                 def wrapped(*a, _o=orig, **k):
@@ -1576,9 +1619,9 @@ class Job(QThread):
 LINE_STYLES = [
     (re.compile(r"FAILED|SETUP NEEDED|SIGN-IN PROBLEM|SOMETHING WENT WRONG|\[MISSING\]|\[missing\]|\[ERROR\]|PROBLEMS|API error"), "red"),
     (re.compile(r"WARNING|\[warn\]|temporary|note:|NOT done|quota is used up|Hit the daily"), "amber"),
-    (re.compile(r"^\[\d+\]\s+added|\[ok\]|Signed in|Nothing to do|Sign-in saved"), "green"),
+    (re.compile(r"^\[\d+\]\s+(added|uploaded)|\[ok\]|Signed in|Nothing to do|Sign-in saved"), "green"),
     (re.compile(r"^\[\d+\]\s+moved|^\[\d+\]\s+removed"), "blue"),
-    (re.compile(r"PLAN ID|DRY RUN|STOPPED|^={5,}"), "accent2"),
+    (re.compile(r"PLAN ID|DRY RUN|STOPPED|^={5,}|^---\s+Batch"), "accent2"),
     (re.compile(r"^\s{2}[0-9 ]+  \d{4}-\d{2}-\d{2}"), "muted"),
 ]
 
@@ -1598,6 +1641,8 @@ STOP_TEXT = {"complete": ("Completed", "green"), "limit": ("Reached your limit",
              "quota": ("Daily quota reached", "amber"), "max_units": ("Unit cap reached", "amber"),
              "manual_sort": ("Needs Manual sort", "red"), "mismatch": ("Stopped: mismatch", "red"),
              "unexpected_position": ("Stopped: unexpected position", "red"), "api_trouble": ("YouTube trouble", "amber"),
+             "daily_limit": ("Daily cap reached", "amber"), "channel_limit": ("Channel limit reached", "amber"),
+             "blocked": ("Blocked until tomorrow", "amber"),
              "failures": ("Repeated failures", "red"), "interrupted": ("Stopped by you", "muted")}
 
 
@@ -2273,9 +2318,11 @@ class ConsolePage(Page):
         self.stats: dict = {}
         stat_row = QHBoxLayout()
         stat_row.setSpacing(12)
+        self.stat_labels: dict = {}
         for key, text, col in (("added", "ADDED", "green"), ("moved", "MOVED", "blue"), ("failed", "FAILED", "red"), ("units", "QUOTA UNITS", "amber")):
             num = CountLabel(22)
             lab = label(text, "section")
+            self.stat_labels[key] = lab
             box = QVBoxLayout()
             box.setSpacing(0)
             box.addWidget(lab)
@@ -2327,6 +2374,10 @@ class ConsolePage(Page):
         self.t0 = 0.0
 
     def begin(self, label_text: str, determinate: bool) -> None:
+        up = label_text.startswith("Upload")                 # the counters mean something else while uploading
+        for key, text in zip(("added", "moved", "failed", "units"),
+                             ("UPLOADED", "BATCH", "FAILED", "TODAY") if up else ("ADDED", "MOVED", "FAILED", "QUOTA UNITS")):
+            self.stat_labels[key].setText(text)
         self.title.setText(label_text)
         self.sub.setText("Running \u2014 you can switch pages; this keeps going.")
         self.pill.set("Running", "accent2", pulse=True)
@@ -3340,6 +3391,265 @@ class ApplyDialog(QDialog):
         return dict(limit=limit, max_units=self.cap_n.value() if self.cap.isChecked() else 0, retry=self.retry.isChecked())
 
 
+# --------------------------------------------------------------------------------------------------- upload
+class UploadDialog(QDialog):
+    """The one place where uploading is approved. Mirrors the CLI's `upload --approve <PLAN ID>`."""
+
+    def __init__(self, s: Snapshot, parent, first_time: bool):
+        super().__init__(parent)
+        self.setWindowTitle("Approve this upload")
+        self.setMinimumWidth(620)
+        g, plan = parent.gs, s.up_plan
+        n, cap, batch = s.up_waiting, int(g["upload_daily"]), int(g["upload_batch"])
+        left = max(0, cap - s.up_today)
+        today = min(n, left)
+        days = (-(-n // max(1, cap))) if left == 0 else (1 if n <= left else 1 + -(-(n - left) // max(1, cap)))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(26, 24, 26, 22)
+        lay.setSpacing(14)
+        lay.addLayout(hbox(IconBadge("upload", "green", 42), vbox(label("Upload these videos?", obj="h2"),
+                      label("Nothing is sent until you press Approve.", "muted"), spacing=0), None, spacing=14))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(10)
+        facts = [("Plan ID", s.up_plan_id), ("Folder", str(plan.get("folder", ""))),
+                 ("Privacy", str(plan.get("privacy", "private"))), ("Videos to upload", str(n)),
+                 ("Today", f"{s.up_today} of {cap} used" + (f" \u00b7 sends up to {today}" if n else "")),
+                 ("Batches", f"{batch} at a time, {g['upload_pause']} s pause between batches"),
+                 ("Estimate", f"about {days} day{'s' if days != 1 else ''}" + (" (starting after the daily reset)" if left == 0 else ""))]
+        for i, (k, v) in enumerate(facts):
+            kl = label(k, "muted")
+            kl.setMinimumHeight(22)
+            grid.addWidget(kl, i, 0)
+            lv = label(v, wrap=True)
+            lv.setFont(mono_font(13) if k == "Plan ID" else ui_font(13, 600))
+            grid.addWidget(lv, i, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addWidget(card(grid, "cardflat", (16, 12, 16, 12)))
+        lay.addWidget(label("HOW MUCH THIS RUN", "section"))
+        self.r_test = QRadioButton("Test run \u2014 upload 1 video, then check it in YouTube Studio")
+        self.r_all = QRadioButton(f"Everything in the plan, {batch} at a time (stops at the daily cap; run again to continue)")
+        (self.r_test if first_time else self.r_all).setChecked(True)
+        lay.addWidget(self.r_test)
+        lay.addWidget(self.r_all)
+        self.retry = QCheckBox(f"Also retry the {s.up_failed} video(s) that failed earlier")
+        self.retry.setVisible(bool(s.up_failed))
+        lay.addWidget(self.retry)
+        note = label("Each file is moved into an \u201cuploaded\u201d folder inside your video folder as soon as YouTube has "
+                     "accepted it, so you can keep it or delete it. Your channel needs full feature access (verified phone "
+                     "number): without it YouTube\u2019s own daily upload limit is far lower than your cap and the run "
+                     "stops early.", "faint", wrap=True)
+        note.setFont(ui_font(11))
+        lay.addWidget(note)
+        self.access = QCheckBox("My channel has full feature access (phone number verified)")
+        verify = button("Verify now", "ghost", "external", "Opens youtube.com/verify")
+        verify.clicked.connect(lambda: open_url("https://www.youtube.com/verify"))
+        lay.addLayout(hbox(self.access, verify, None))
+        self.ok = QCheckBox("I have looked over the list on the Upload page and approve it")
+        lay.addWidget(self.ok)
+        self.go = button("Approve && upload", "success", "upload")
+        self.go.setEnabled(False)
+        cancel = button("Cancel", "ghost")
+        for box in (self.access, self.ok):
+            box.toggled.connect(lambda _c: self.go.setEnabled(self.access.isChecked() and self.ok.isChecked()))
+        self.go.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        lay.addLayout(hbox(None, cancel, self.go, spacing=10))
+
+    def options(self) -> dict:
+        return dict(limit=1 if self.r_test.isChecked() else 0, retry=self.retry.isChecked())
+
+
+class UploadPage(Page):
+    """Upload the videos of a folder 15 at a time (up to the daily cap), then file them into 'uploaded'."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        gs = win.gs
+        self._building = True
+        warn = QFrame()
+        warn.setObjectName("banner")
+        wl = QHBoxLayout(warn)
+        wl.setContentsMargins(18, 12, 12, 12)
+        wl.addWidget(label("Your channel needs full feature access for this to work. Verify the phone number at "
+                           "youtube.com/verify (Studio \u2192 Settings \u2192 Channel \u2192 Feature eligibility). Without it YouTube\u2019s "
+                           "daily upload limit is far lower than 100 and you will hit it fast. YouTube does not publish the exact "
+                           "limit of a channel; the run stops cleanly when YouTube says it is reached.", wrap=True), 1)
+        vb = button("Verify phone", "", "external", "Opens youtube.com/verify")
+        vb.clicked.connect(lambda: open_url("https://www.youtube.com/verify"))
+        wl.addWidget(vb)
+
+        self.c_wait = StatCard("Waiting", "upload", "amber")
+        self.c_today = StatCard("Uploaded today", "check", "green")
+        self.c_total = StatCard("Uploaded in total", "folder", "blue")
+        self.c_fail = StatCard("Failed", "warn", "red")
+        cards = QHBoxLayout()
+        cards.setSpacing(14)
+        for c in (self.c_wait, self.c_today, self.c_total, self.c_fail):
+            cards.addWidget(c)
+
+        self.folder = QLineEdit(str(gs["upload_folder"]))
+        self.folder.setPlaceholderText("Folder with the videos to upload \u2026")
+        browse, opener = button("Browse", "", "folder"), button("Open", "ghost", "external", "Open the folder")
+        browse.clicked.connect(self._browse)
+        opener.clicked.connect(lambda: self.folder.text().strip() and open_path(Path(self.folder.text().strip())))
+        self.privacy = QComboBox()
+        for key, text in (("private", "Private"), ("unlisted", "Unlisted"), ("public", "Public")):
+            self.privacy.addItem(text, key)
+        self.kids = QComboBox()
+        for key, text in (("default", "Use my channel\u2019s default"), ("no", "No, not made for kids"), ("yes", "Yes, made for kids")):
+            self.kids.addItem(text, key)
+        self.batch = QSpinBox()
+        self.batch.setRange(1, 50)
+        self.batch.setSuffix(" videos")
+        self.daily = QSpinBox()
+        self.daily.setRange(1, 1000)
+        self.daily.setSuffix(" per day")
+        self.pause = QSpinBox()
+        self.pause.setRange(0, 3600)
+        self.pause.setSuffix(" seconds")
+        self.fixdates = QCheckBox("Write dates in the title as YYYY MM DD (2026-12-13 \u2192 2026 12 13)")
+        for w in (self.privacy, self.kids):
+            w.currentIndexChanged.connect(self._store)
+        for w in (self.batch, self.daily, self.pause):
+            w.valueChanged.connect(self._store)
+        self.folder.editingFinished.connect(self._store)
+        self.fixdates.toggled.connect(self._store)
+        g = QGridLayout()
+        g.setHorizontalSpacing(16)
+        g.setVerticalSpacing(10)
+        g.setColumnStretch(1, 1)
+        g.setColumnStretch(3, 1)
+        g.addWidget(label("Folder"), 0, 0)
+        g.addLayout(hbox(self.folder, browse, opener, spacing=8), 0, 1, 1, 3)
+        for r, (left, right) in enumerate((((" Privacy", self.privacy), ("Made for kids", self.kids)),
+                                           (("Batch size", self.batch), ("Daily cap", self.daily)),
+                                           (("Pause between batches", self.pause), None)), 1):
+            g.addWidget(label(left[0].strip()), r, 0)
+            g.addWidget(left[1], r, 1)
+            if right:
+                g.addWidget(label(right[0]), r, 2)
+                g.addWidget(right[1], r, 3)
+        g.addWidget(self.fixdates, 3, 2, 1, 2)
+        note = label("The titles come from the file names, and this tool sorts by the YYYY MM DD date in the title, so name files "
+                     "like \u201c2026 12 13 Family trip.mp4\u201d. Only files directly in the folder are uploaded, never sub-folders.",
+                     "faint", wrap=True)
+        note.setFont(ui_font(11))
+        box = QVBoxLayout()
+        box.setSpacing(12)
+        box.addLayout(g)
+        box.addWidget(note)
+
+        self.scan_btn = button("Scan folder", "", "refresh", "Lists what would be uploaded. Nothing is sent.")
+        self.go_btn = button("Approve && upload\u2026", "primary", "upload")
+        self.scan_btn.clicked.connect(win.start_upload_scan)
+        self.go_btn.clicked.connect(win.start_upload)
+        self.go_btn.setEnabled(False)
+        self.status = label("", "muted")
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["#", "DATE", "TITLE", "SIZE", "STATUS", "NOTE"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setShowGrid(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(2, QHeaderView.Stretch)
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)
+        for c, w in ((0, 50), (1, 100), (3, 90), (4, 110)):
+            hh.setSectionResizeMode(c, QHeaderView.Fixed)
+            self.table.setColumnWidth(c, w)
+        self.empty = label("Choose a folder and press \u201cScan folder\u201d to see what would be uploaded.", "muted")
+        self.empty.setAlignment(Qt.AlignCenter)
+
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(30, 26, 30, 22)
+        lay.setSpacing(14)
+        lay.addLayout(self.header("Upload", "Upload a folder of videos 15 at a time, up to the daily cap"))
+        lay.addWidget(warn)
+        lay.addLayout(cards)
+        lay.addWidget(card(box))
+        lay.addLayout(hbox(self.scan_btn, self.go_btn, self.status, None, spacing=10))
+        lay.addWidget(self.table)
+        lay.addWidget(self.empty)
+        self.table.setMinimumHeight(260)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.scrolling(inner))
+        self.load_from(gs)
+
+    def load_from(self, gs) -> None:
+        self._building = True
+        self.folder.setText(str(gs["upload_folder"]))
+        self.privacy.setCurrentIndex(max(0, self.privacy.findData(gs["upload_privacy"])))
+        self.kids.setCurrentIndex(max(0, self.kids.findData(gs["upload_kids"])))
+        self.batch.setValue(int(gs["upload_batch"]))
+        self.daily.setValue(int(gs["upload_daily"]))
+        self.pause.setValue(int(gs["upload_pause"]))
+        self.fixdates.setChecked(bool(gs["upload_fix_dates"]))
+        self._building = False
+
+    def _browse(self) -> None:
+        start = self.folder.text().strip() or str(Path.home())
+        picked = QFileDialog.getExistingDirectory(self, "Folder with the videos to upload", start)
+        if picked:
+            self.folder.setText(picked)
+            self._store()
+
+    def _store(self, *_a) -> None:
+        if self._building:
+            return
+        gs = self.win.gs
+        gs.update(upload_folder=self.folder.text().strip(), upload_privacy=self.privacy.currentData(),
+                  upload_kids=self.kids.currentData(), upload_batch=self.batch.value(), upload_daily=self.daily.value(),
+                  upload_pause=self.pause.value(), upload_fix_dates=self.fixdates.isChecked())
+        gs.save()
+        if self.win.snap:
+            self.refresh(self.win.snap)
+
+    def refresh(self, s: Snapshot) -> None:
+        gs = self.win.gs
+        cap = int(gs["upload_daily"])
+        self.c_wait.set_value(s.up_waiting, "ready to upload")
+        self.c_today.set_value(s.up_today, f"of {cap} today")
+        self.c_total.set_value(s.up_total, "moved to 'uploaded'")
+        self.c_fail.set_value(s.up_failed, "retry from the dialog")
+        plan = s.up_plan
+        stale = bool(plan) and (str(plan.get("folder", "")) != str(Path(self.folder.text().strip() or ".").expanduser().resolve())
+                                or plan.get("privacy") != gs["upload_privacy"] or plan.get("made_for_kids") != gs["upload_kids"])
+        self.go_btn.setEnabled(bool(plan) and not stale and (s.up_waiting + s.up_failed) > 0 and s.client_ok)
+        if not plan:
+            self.status.setText("")
+        elif stale:
+            self.status.setText("The folder or settings changed since the last scan \u2014 scan again.")
+        elif s.up_blocked:
+            self.status.setText("YouTube said the channel reached its daily limit. Try again after "
+                                + s.up_blocked.astimezone().strftime("%H:%M on %Y-%m-%d") + ".")
+        elif not s.client_ok:
+            self.status.setText("Add your Google credentials on the Setup page first.")
+        else:
+            self.status.setText(f"Plan {s.up_plan_id} \u00b7 scanned {fmt_ago(parse_iso(plan.get('created_at', '')))}")
+        rows = s.up_rows
+        self.table.setVisible(bool(rows))
+        self.empty.setVisible(not rows)
+        self.table.setRowCount(len(rows))
+        colors = {"Waiting": "text", "Uploaded": "green", "Failed": "red", "Changed": "amber", "Missing": "faint"}
+        for r, row in enumerate(rows):
+            vals = [str(r + 1), row["date"] or "\u2014", row["title"], f"{row['size'] / 1e6:,.0f} MB", row["status"], row["note"]]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c == 4:
+                    it.setForeground(QBrush(T(colors.get(row["status"], "text"))))
+                elif row["status"] in ("Uploaded", "Missing"):
+                    it.setForeground(QBrush(T("faint")))
+                self.table.setItem(r, c, it)
+
+    def retheme(self) -> None:
+        for b_ in self.findChildren(QPushButton):
+            retheme_button(b_)
+
+
 # =================================================================================================== main window
 # --------------------------------------------------------------------------------------------------- toolkit
 import photo_toolkit as tk                                              # noqa: E402  (remove_duplicates10.py)
@@ -3759,7 +4069,8 @@ class UpdateWidget(QFrame):
 
 class MainWindow(QMainWindow):
     PAGES = [("dashboard", "Dashboard", "dashboard"), ("playlist", "Playlist", "playlist"), ("review", "Review", "review"),
-             ("console", "Console", "console"), ("reports", "Reports", "report"), ("toolkit", "Toolkit", "folder"),
+             ("console", "Console", "console"), ("reports", "Reports", "report"), ("upload", "Upload", "upload"),
+             ("toolkit", "Toolkit", "folder"),
              ("setup", "Setup", "setup"),
              ("settings", "Settings", "settings")]
 
@@ -3819,7 +4130,7 @@ class MainWindow(QMainWindow):
         sl.addWidget(self.updater)
 
         for cls, key in ((DashboardPage, "dashboard"), (PlaylistPage, "playlist"), (ReviewPage, "review"),
-                         (ConsolePage, "console"), (ReportsPage, "reports"), (ToolkitPage, "toolkit"), (SetupPage, "setup"), (SettingsPage, "settings")):
+                         (ConsolePage, "console"), (ReportsPage, "reports"), (UploadPage, "upload"), (ToolkitPage, "toolkit"), (SetupPage, "setup"), (SettingsPage, "settings")):
             pg = cls(self)
             self.pages[key] = pg
             self.stack.addWidget(pg)
@@ -3918,6 +4229,7 @@ class MainWindow(QMainWindow):
         self.nav["review"].set_badge(s.n_review, "red")
         self.nav["playlist"].set_badge(s.waiting, "amber")
         self.nav["setup"].set_badge(0 if s.client_ok else 1, "red")
+        self.nav["upload"].set_badge(s.up_waiting, "amber")
         if self.tour is not None:
             self.tour.sync(s)
 
@@ -3979,7 +4291,8 @@ class MainWindow(QMainWindow):
             return True
         return False
 
-    def start_job(self, kind: str, text: str, argv: list, determinate: bool = False, limit: int = 0) -> None:
+    def start_job(self, kind: str, text: str, argv: list, determinate: bool = False, limit: int = 0,
+                  show_console: bool = True) -> None:
         if self.busy():
             return
         self.run_ctx = dict(kind=kind, total=0, done=0, limit=limit, failed=0, added=0, moved=0, t0=dt.datetime.now(dt.timezone.utc),
@@ -3991,7 +4304,8 @@ class MainWindow(QMainWindow):
         self.job.line.connect(self.on_line)
         self.job.finished_code.connect(self.on_done)
         self.job.start()
-        self.goto("console")
+        if show_console:
+            self.goto("console")
 
     def start_doctor(self) -> None:
         self.start_job("doctor", "Health check", ["doctor"] + self._common())
@@ -4036,6 +4350,41 @@ class MainWindow(QMainWindow):
             argv += ["--use-playlist", self.gs["use_playlist"]]
         self.start_job("apply", "Apply \u00b7 " + (f"{o['limit']} operations" if o["limit"] else "full plan"), argv, True, o["limit"])
 
+    def start_upload_scan(self) -> None:
+        g = self.gs
+        folder = str(g["upload_folder"]).strip()
+        if not folder or not Path(folder).expanduser().is_dir():
+            self.toast("warn", "Choose the folder with your videos", "Use Browse on the Upload page.")
+            return
+        argv = ["upload-scan", "--folder", folder, "--privacy", g["upload_privacy"], "--made-for-kids", g["upload_kids"],
+                "--batch-size", str(g["upload_batch"]), "--daily-limit", str(g["upload_daily"])] + self._common()
+        if not g["upload_fix_dates"]:
+            argv.append("--no-title-fix")
+        self.start_job("upload-scan", "Upload \u00b7 scan folder", argv, show_console=False)
+
+    def start_upload(self) -> None:
+        s = self.snap
+        if self.busy():
+            return
+        if not s.client_ok:
+            self.toast("warn", "Add your Google credentials first", "Drop client_secret.json on this window.", "Open Setup", lambda: self.goto("setup"))
+            return
+        if not s.up_plan_id or (s.up_waiting + s.up_failed) == 0:
+            self.toast("info", "Nothing to upload", "Scan a folder first; the list comes from that dry run.")
+            return
+        first = not any(r.get("uploaded", 0) for r in s.up_runs)
+        dlg = UploadDialog(s, self, first)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        o, g = dlg.options(), self.gs
+        argv = ["upload", "--approve", s.up_plan_id, "--batch-size", str(g["upload_batch"]), "--daily-limit", str(g["upload_daily"]),
+                "--batch-pause", str(g["upload_pause"])] + self._common() + self._browser()
+        if o["limit"]:
+            argv += ["--limit", str(o["limit"])]
+        if o["retry"]:
+            argv.append("--retry-failed")
+        self.start_job("upload", "Upload \u00b7 " + ("1 test video" if o["limit"] else "full plan"), argv, True, o["limit"])
+
     def stop_job(self) -> None:
         if self.job and self.job.isRunning():
             self.run_ctx["stopping"] = True
@@ -4048,6 +4397,9 @@ class MainWindow(QMainWindow):
     _RE_STEP = re.compile(r"^\[(\d+)\]\s+(added|moved|removed)")
     _RE_PLAN = re.compile(r"to add:\s*(\d+)\s+to move:\s*(\d+)(?:\s+duplicates to remove:\s*(\d+))?")
     _RE_URL = re.compile(r"(https://accounts\.google\.com/\S+)")
+    _RE_UPLOADED = re.compile(r"^\[(\d+)\]\s+uploaded\s")
+    _RE_UP_PLAN = re.compile(r"to upload:\s*(\d+)\s+batch size:\s*\d+\s+daily cap:\s*(\d+)\s+already used today:\s*(\d+)")
+    _RE_BATCH = re.compile(r"^---\s+Batch\s+(\d+):")
 
     def on_line(self, line: str) -> None:
         con, ctx = self.pages["console"], self.run_ctx
@@ -4063,6 +4415,21 @@ class MainWindow(QMainWindow):
             total = sum(int(x or 0) for x in m.groups())
             ctx["total"] = min(total, ctx["limit"]) if ctx["limit"] else total
             con.set_progress(0, ctx["total"])
+        m = self._RE_UP_PLAN.search(line)
+        if m:
+            n, cap, used = (int(x) for x in m.groups())
+            ctx["used0"] = used
+            ctx["total"] = min(n, max(0, cap - used), ctx["limit"] or n)
+            con.set_progress(0, ctx["total"])
+            con.set_counts(units=used)
+        if self._RE_UPLOADED.match(line):
+            ctx["done"] += 1
+            ctx["added"] += 1
+            con.set_counts(added=ctx["added"], units=ctx.get("used0", 0) + ctx["done"] + ctx["failed"])
+            con.set_progress(ctx["done"], ctx["total"])
+        m = self._RE_BATCH.match(line)
+        if m:
+            con.set_counts(moved=int(m.group(1)))
         if "FAILED " in line and line.lstrip().startswith("FAILED"):
             ctx["failed"] += 1
             con.set_counts(failed=ctx["failed"])
@@ -4106,6 +4473,35 @@ class MainWindow(QMainWindow):
                                f"{done} done, {s.waiting} still waiting. " + ("Resume after the quota reset." if run["stop_reason"] == "quota" else "Apply again to continue."))
                 else:
                     self.toast("error", text, run.get("stop_reason", ""), "See console", lambda: self.goto("console"))
+            else:
+                self._failed(code, con)
+        elif kind == "upload-scan":
+            if code == engine.EXIT_OK:
+                con.finish("Done", "green")
+                self.toast("success", "Folder scanned", f"{s.up_waiting} video(s) ready to upload. Nothing was sent to YouTube.",
+                           "Review", lambda: self.goto("upload"))
+            else:
+                self._failed(code, con)
+        elif kind == "upload":
+            run = next((r for r in reversed(s.up_runs) if (parse_iso(r.get("started", "")) or ctx["t0"]) >= ctx["t0"] - dt.timedelta(seconds=3)), None)
+            if run:
+                text, key = STOP_TEXT.get(run.get("stop_reason", ""), ("Finished", "muted"))
+                con.finish(text, key)
+                con.set_counts(added=run.get("uploaded", 0), failed=run.get("failed", 0), moved=run.get("batches", 0), units=s.up_today)
+                n, why = run.get("uploaded", 0), run.get("stop_reason", "")
+                if why == "complete" and not s.up_failed:
+                    self.toast("success", "All videos uploaded", f"{n} uploaded. Originals are in the 'uploaded' folder. "
+                               "Run a Sync to place them in the archive playlist.", "Sync", self.start_sync, ms=12000)
+                    if self.gs["confetti"] and n:
+                        self.confetti.burst()
+                elif why in ("daily_limit", "channel_limit", "quota", "limit"):
+                    self.toast("info" if why == "limit" else "warn", text, f"{n} uploaded, {s.up_waiting} still waiting. "
+                               + ("Run it again to continue." if why == "limit" else "Resume after the daily reset (the same Approve button)."))
+                else:
+                    self.toast("error" if why == "failures" else "warn", text, f"{n} uploaded, {run.get('failed', 0)} failed.", "See console", lambda: self.goto("console"))
+            elif s.up_blocked:
+                con.finish("Blocked until tomorrow", "amber")
+                self.toast("warn", "YouTube's channel limit is still active", "Try again after " + s.up_blocked.astimezone().strftime("%H:%M on %Y-%m-%d") + ".")
             else:
                 self._failed(code, con)
         elif kind == "verify":

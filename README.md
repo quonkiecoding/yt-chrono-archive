@@ -35,9 +35,13 @@ later and it is inserted in its correct place, not at the end.
 - **Never guesses dates.** Missing, invalid or ambiguous dates go to `manual_review.csv`. Fix them with an override file
   instead of editing titles.
 - **Quota aware.** Stops cleanly at YouTube's daily limit and resumes where it stopped.
+- **Bulk upload.** An **Upload** tab (and `upload-scan` / `upload` commands) sends a folder of videos 15 at a time, up
+  to a daily cap of 100, then moves every finished file into an `uploaded` sub-folder you can keep or delete. Same
+  rule as everything else: a dry run first, then your approval. Needs a channel with full feature access (verified
+  phone number), see [docs/usage.md](docs/usage.md#uploading-videos).
 - **Desktop app and CLI.** A PySide6 "Mission Control" GUI (dashboard, timeline, review, console, reports, guided
   Google setup) on top of the same engine the command line uses.
-- **Tested offline.** 74 tests run against a fake YouTube API: no network, no credentials.
+- **Tested offline.** 105 tests run against a fake YouTube API: no network, no credentials.
 - **Free and local.** Only Google's own YouTube Data API and your own sign-in. Nothing is hosted.
 
 ## Quick start
@@ -76,6 +80,8 @@ python yt_chrono_archive.py sync                               # DRY RUN: writes
 python yt_chrono_archive.py apply --approve <CODE> --limit 5   # small test, then check YouTube
 python yt_chrono_archive.py apply --approve <CODE>             # the rest (safe to repeat)
 python yt_chrono_archive.py verify                             # read-only check of the live playlist
+python yt_chrono_archive.py upload-scan --folder D:/videos       # optional: DRY RUN of a bulk upload (no network)
+python yt_chrono_archive.py upload --approve <CODE>            # upload 15 at a time, up to 100 a day
 ```
 
 ### Title format
@@ -96,8 +102,9 @@ Start each video title with the date as `YYYY MM DD`, followed by anything else,
 ## Safety
 
 The program can only: create the archive playlist (when none exists), insert an item, change an item's position,
-and, only if you pass `--remove-duplicates`, delete an extra copy of a video already in the playlist. It never edits
-your videos or the playlist's title, description or privacy. Credentials stay in `secrets/` and are redacted from
+upload the video files you approve in the Upload tab, and, only if you pass `--remove-duplicates`, delete an extra
+copy of a video already in the playlist. It never edits or deletes your existing videos or the playlist's title,
+description or privacy, and it never deletes your video files (uploaded ones are moved, not removed). Credentials stay in `secrets/` and are redacted from
 logs. **Never share `client_secret.json` or token files.** Details in [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Project layout
