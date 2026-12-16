@@ -28,3 +28,7 @@ Thumbs.db
 # Claude Code local settings (shared CLAUDE.md is committed, personal settings are not)
 .claude/settings.local.json
 CLAUDE.local.md
+
+# Updater state
+installed_release.json
+.update_backup/

@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Optional
 
 APP_NAME = "YT Chrono Archive"
-GUI_VERSION = "1.0.0"
+GUI_VERSION = "2.0.0"
 FROZEN = bool(getattr(sys, "frozen", False))                            # True only inside the packaged .exe
 # Normal run: the project folder (unchanged). Packaged .exe: the folder the .exe sits in, so settings, data and
 # secrets live next to it exactly as they do next to the .py files.
@@ -157,16 +157,22 @@ if not FROZEN and not (HERE / "yt_chrono_archive.py").exists():
     _fatal(APP_NAME, "yt_chrono_archive.py was not found next to this file.\n\nPut this GUI file into the same "
                      f"folder as yt_chrono_archive.py:\n  {HERE}")
 import yt_chrono_archive as engine                                      # noqa: E402  (the unchanged engine)
+import yt_chrono_updater as updater                                    # noqa: E402  (release self-updater)
 
 os.chdir(HERE)                                                          # relative paths mean the project folder
 
 # ---------------------------------------------------------------------------------------------------- theme
-# Premium monochrome look: near-black surfaces, white buttons, Inter type. Every colour is generated from four
+# Premium monochrome look: near-black surfaces, white buttons, San Francisco style type (see FONT_FAMILIES). Every colour is generated from four
 # knobs (Settings > Appearance): accent hue / intensity and background hue / tint. At intensity 0 and tint 0 the
 # whole UI is pure neutral black + white; the sliders only add colour on top of that.
 COLOR_DEFAULTS = dict(accent_hue=215, accent_sat=0, bg_hue=230, bg_tint=0)
-FONT_FAMILIES = ["Inter", "Segoe UI Variable Text", "Segoe UI", "SF Pro Text", "Helvetica Neue", "Ubuntu", "Cantarell",
-                 "Noto Sans", "Arial"]
+# Apple's San Francisco may not be redistributed, so it is used when the computer has it (macOS, or installed from
+# developer.apple.com/fonts). Everywhere else the bundled Inter is used: it was drawn for the same job as SF and is
+# tuned below (tracking and weights) to feel like it.
+FONT_FAMILIES = ["SF Pro Text", "SF Pro Display", ".AppleSystemUIFont", "-apple-system", "Inter", "Helvetica Neue",
+                 "Segoe UI Variable Text", "Segoe UI", "Ubuntu", "Cantarell", "Noto Sans", "Arial"]
+FONT_FAMILIES_DISPLAY = ["SF Pro Display", "SF Pro Text", ".AppleSystemUIFont", "-apple-system", "Inter Display", "Inter",
+                         "Helvetica Neue", "Segoe UI Variable Display", "Segoe UI", "Ubuntu", "Cantarell", "Noto Sans", "Arial"]
 FONT_FILES = ("Inter-Regular.ttf", "Inter-Medium.ttf", "Inter-SemiBold.ttf", "Inter-Bold.ttf")
 
 
@@ -250,10 +256,14 @@ def load_fonts() -> None:
 
 
 def ui_font(px: int, weight: int = 400) -> QFont:
+    """San Francisco style text: SF Pro Display from 20px up, SF Pro Text below, with Apple's optical tracking
+    (a little tighter as the type gets bigger) and a lighter bold, like macOS."""
     f = QFont()
-    f.setFamilies(FONT_FAMILIES)
+    f.setFamilies(FONT_FAMILIES_DISPLAY if px >= 20 else FONT_FAMILIES)
     f.setPixelSize(px)
-    f.setWeight(QFont.Weight(min((400, 500, 600, 700, 800), key=lambda w: abs(w - weight))))
+    f.setWeight(QFont.Weight(min((400, 500, 600, 700), key=lambda w: abs(w - min(weight, 650 if weight >= 700 else weight)))))
+    f.setLetterSpacing(QFont.AbsoluteSpacing, -0.01 * px if px < 20 else -0.022 * px)
+    f.setStyleStrategy(QFont.PreferAntialias)
     return f
 
 
@@ -302,6 +312,7 @@ def build_qss() -> str:
     c = T.c
     a = _assets()
     fam = ",".join(f'"{f}"' for f in FONT_FAMILIES)
+    fam_display = ",".join(f'"{f}"' for f in FONT_FAMILIES_DISPLAY)
     rainbow = ",".join(f"stop:{i / 6:.4f} {_hsl(i * 60, 0.85, 0.58)}" for i in range(7))
     return f"""
 * {{ font-family: {fam}; }}
@@ -309,7 +320,7 @@ QWidget {{ color: {c['text']}; }}
 QMainWindow, QDialog, #root, #page {{ background: {c['bg']}; }}
 #sidebar {{ background: {c['sidebar']}; border-right: 1px solid {c['border']}; }}
 QLabel {{ background: transparent; }}
-QLabel#h1 {{ font-size: 26px; font-weight: 700; }}
+QLabel#h1 {{ font-family: {fam_display}; font-size: 26px; font-weight: 600; }}
 QLabel#h2 {{ font-size: 15px; font-weight: 600; }}
 QLabel#muted, QLabel[role="muted"] {{ color: {c['muted']}; }}
 QLabel[role="faint"] {{ color: {c['faint']}; }}
@@ -328,11 +339,11 @@ QPushButton:hover {{ background: {c['surface3']}; }}
 QPushButton:pressed {{ background: {c['border']}; }}
 QPushButton:disabled {{ color: {c['faint']}; background: {c['surface']}; border-color: {c['border']}; }}
 QPushButton[variant="primary"] {{ color: {c['onaccent']}; border: none; padding: 10px 24px; border-radius: 500px;
-    font-weight: 700; background: {c['accent']}; }}
+    font-weight: 600; background: {c['accent']}; }}
 QPushButton[variant="primary"]:hover {{ background: {c['accent_hover']}; }}
 QPushButton[variant="primary"]:pressed {{ background: {c['accent_press']}; }}
 QPushButton[variant="primary"]:disabled {{ background: {c['surface3']}; color: {c['faint']}; }}
-QPushButton[variant="success"] {{ color: #06241a; border: none; border-radius: 500px; font-weight: 700; background: {c['green']}; }}
+QPushButton[variant="success"] {{ color: #06241a; border: none; border-radius: 500px; font-weight: 600; background: {c['green']}; }}
 QPushButton[variant="success"]:hover {{ background: {_shift(c['green'], -0.06)}; }}
 QPushButton[variant="success"]:disabled {{ background: {c['surface3']}; color: {c['faint']}; }}
 QPushButton[variant="danger"] {{ color: {c['red']}; background: {T.css('red',0.10)}; border: 1px solid {T.css('red',0.35)}; }}
@@ -1015,17 +1026,19 @@ class Histogram(QWidget):
 
 
 class NavButton(QAbstractButton):
+    HEIGHT = 48                                           # sidebar buttons: bigger target, bigger icon and text
+
     def __init__(self, icon_name: str, text: str):
         super().__init__()
         self.icon_name, self.badge, self.badge_key = icon_name, 0, "amber"
         self.setText(text)
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(42)
+        self.setFixedHeight(self.HEIGHT)
         self.setAttribute(Qt.WA_Hover, True)
 
     def sizeHint(self) -> QSize:
-        return QSize(190, 42)
+        return QSize(236, self.HEIGHT)
 
     def set_badge(self, n: int, key: str = "amber") -> None:
         self.badge, self.badge_key = n, key
@@ -1034,34 +1047,137 @@ class NavButton(QAbstractButton):
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(self.rect()).adjusted(10, 2, -10, -2)
+        r = QRectF(self.rect()).adjusted(12, 2, -12, -2)
         p.setPen(Qt.NoPen)
         if self.isChecked():
             g = QLinearGradient(r.topLeft(), r.topRight())
             g.setColorAt(0, T("accent", 0.13))
             g.setColorAt(1, T("accent", 0.02))
             p.setBrush(g)
-            p.drawRoundedRect(r, 10, 10)
+            p.drawRoundedRect(r, 12, 12)
             p.setBrush(T("accent"))
-            p.drawRoundedRect(QRectF(2, r.top() + 9, 3.5, r.height() - 18), 1.75, 1.75)
+            p.drawRoundedRect(QRectF(2, r.top() + 10, 3.5, r.height() - 20), 1.75, 1.75)
         elif self.underMouse():
             p.setBrush(T("surface2"))
-            p.drawRoundedRect(r, 10, 10)
+            p.drawRoundedRect(r, 12, 12)
         col = T("text") if self.isChecked() else T("muted")
-        draw_icon(p, self.icon_name, QRectF(r.x() + 12, r.center().y() - 9, 18, 18), T("accent2") if self.isChecked() else col)
+        draw_icon(p, self.icon_name, QRectF(r.x() + 14, r.center().y() - 11, 22, 22), T("accent2") if self.isChecked() else col)
         p.setPen(col)
-        p.setFont(ui_font(13, 650 if self.isChecked() else 500))
-        p.drawText(QRectF(r.x() + 42, r.y(), r.width() - 70, r.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
+        p.setFont(ui_font(15, 600 if self.isChecked() else 500))
+        p.drawText(QRectF(r.x() + 50, r.y(), r.width() - 80, r.height()), Qt.AlignVCenter | Qt.AlignLeft, self.text())
         if self.badge:
             txt = str(self.badge) if self.badge < 1000 else f"{self.badge / 1000:.1f}k"
             p.setFont(ui_font(11, 700))
             w = QFontMetrics(p.font()).horizontalAdvance(txt) + 14
-            br = QRectF(r.right() - w - 8, r.center().y() - 9, w, 18)
+            br = QRectF(r.right() - w - 10, r.center().y() - 10, w, 20)
             p.setBrush(T(self.badge_key, 0.2))
             p.setPen(Qt.NoPen)
-            p.drawRoundedRect(br, 9, 9)
+            p.drawRoundedRect(br, 10, 10)
             p.setPen(T(self.badge_key))
             p.drawText(br, Qt.AlignCenter, txt)
+
+
+class _AvatarLoader(QObject):
+    loaded = Signal(bytes)
+
+
+class CreditsCard(QAbstractButton):
+    """"Built by @quonkies" with the profile picture from X. The picture is downloaded once in the background and
+    cached in data/; until it arrives (or if the computer is offline) a monogram is drawn. Nothing else is sent."""
+    HANDLE, URL = "quonkies", "https://x.com/quonkies"
+    AVATAR_URLS = ("https://unavatar.io/x/quonkies?fallback=false", "https://unavatar.io/twitter/quonkies?fallback=false")
+    CACHE = HERE / "data" / "avatar_quonkies.img"
+    MAX_AGE = 7 * 24 * 3600                                # refresh the picture once a week
+
+    def __init__(self):
+        super().__init__()
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(66)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setToolTip("Open @quonkies on X")
+        self.clicked.connect(lambda: open_url(self.URL))
+        self.avatar: Optional[QPixmap] = None
+        self.loader = _AvatarLoader()
+        self.loader.loaded.connect(self._set_avatar)
+        try:
+            if self.CACHE.exists():
+                self._set_avatar(self.CACHE.read_bytes(), save=False)
+        except OSError:
+            pass
+        try:
+            stale = (not self.CACHE.exists()) or time.time() - self.CACHE.stat().st_mtime > self.MAX_AGE
+        except OSError:
+            stale = True
+        if stale:
+            threading.Thread(target=self._download, daemon=True).start()
+
+    def sizeHint(self) -> QSize:
+        return QSize(236, 66)
+
+    def _download(self) -> None:
+        import urllib.request
+        for url in self.AVATAR_URLS:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{GUI_VERSION}"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    data = resp.read(3_000_000)
+                if data:
+                    self.loader.loaded.emit(data)
+                    return
+            except Exception:                              # offline, blocked, handle missing: keep the monogram
+                continue
+
+    def _set_avatar(self, data: bytes, save: bool = True) -> None:
+        pm = QPixmap()
+        if not pm.loadFromData(data) or pm.isNull():
+            return
+        self.avatar = pm.scaled(96, 96, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        if save:
+            try:
+                self.CACHE.parent.mkdir(parents=True, exist_ok=True)
+                self.CACHE.write_bytes(data)
+            except OSError:
+                pass
+        self.update()
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        r = QRectF(self.rect()).adjusted(12, 3, -12, -3)
+        p.setPen(QPen(T("border"), 1))
+        p.setBrush(T("surface2") if self.underMouse() else T("surface"))
+        p.drawRoundedRect(r, 14, 14)
+        d = 40.0
+        av = QRectF(r.x() + 12, r.center().y() - d / 2, d, d)
+        path = QPainterPath()
+        path.addEllipse(av)
+        if self.avatar is not None:
+            p.save()
+            p.setClipPath(path)
+            p.drawPixmap(av.toRect(), self.avatar)
+            p.restore()
+        else:
+            g = QLinearGradient(av.topLeft(), av.bottomRight())
+            g.setColorAt(0, T("accent"))
+            g.setColorAt(1, T("accent2"))
+            p.setPen(Qt.NoPen)
+            p.setBrush(g)
+            p.drawEllipse(av)
+            p.setPen(T("onaccent"))
+            p.setFont(ui_font(18, 600))
+            p.drawText(av, Qt.AlignCenter, self.HANDLE[0].upper())
+        p.setPen(QPen(T("border"), 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(av)
+        tx = av.right() + 12
+        tw = r.right() - tx - 8
+        p.setPen(T("faint"))
+        p.setFont(ui_font(11, 500))
+        p.drawText(QRectF(tx, r.center().y() - 19, tw, 16), Qt.AlignVCenter | Qt.AlignLeft, "Built by")
+        p.setPen(T("text"))
+        p.setFont(ui_font(14, 600))
+        p.drawText(QRectF(tx, r.center().y() - 3, tw, 20), Qt.AlignVCenter | Qt.AlignLeft, f"@{self.HANDLE}")
 
 
 class Toast(QFrame):
@@ -2813,6 +2929,48 @@ class StepDots(QWidget):
             x += w + 6
 
 
+class SmoothProgress(QWidget):
+    """Slim progress bar that glides to its new value instead of jumping."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(6)
+        self._v = 0.0
+        self.anim = QVariantAnimation(self)
+        self.anim.setDuration(420)
+        self.anim.setEasingCurve(QEasingCurve.OutCubic)
+        self.anim.valueChanged.connect(self._tick)
+
+    def _tick(self, v) -> None:
+        self._v = float(v)
+        self.update()
+
+    def set_value(self, frac: float, animate: bool = True) -> None:
+        frac = max(0.0, min(1.0, frac))
+        self.anim.stop()
+        if not animate:
+            self._tick(frac)
+            return
+        self.anim.setStartValue(self._v)
+        self.anim.setEndValue(frac)
+        self.anim.start()
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        r = QRectF(self.rect())
+        p.setBrush(T("surface3"))
+        p.drawRoundedRect(r, 3, 3)
+        w = r.width() * self._v
+        if w > 0:
+            g = QLinearGradient(r.topLeft(), r.topRight())
+            g.setColorAt(0, T("accent"))
+            g.setColorAt(1, T("accent2"))
+            p.setBrush(g)
+            p.drawRoundedRect(QRectF(0, 0, max(w, 6.0), r.height()), 3, 3)
+
+
 class Tour(QWidget):
     """Welcome tour shown on first launch (and from Setup > Guided setup). It sits on top of the window, walks the
     user through the Google credentials with a button for every browser step, finds the downloaded client file by
@@ -2843,14 +3001,26 @@ class Tour(QWidget):
         self.back.clicked.connect(lambda: self.go(self.i - 1))
         self.next = button("Next", "primary", "", min_w=130)
         self.next.clicked.connect(self._next)
-        self.dots = StepDots(self.n)
+        self.bar = SmoothProgress()
+        self.pct = label("", "faint")
+        self.pct.setFont(ui_font(11, 600))
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(34, 26, 34, 26)
         lay.setSpacing(16)
         lay.addLayout(hbox(self.kicker, None, self.skip))
+        lay.addLayout(hbox(self.bar, self.pct, spacing=12))
         lay.addWidget(self.stack)
         lay.addSpacing(4)
-        lay.addLayout(hbox(self.back, None, self.dots, None, self.next))
+        lay.addLayout(hbox(self.back, None, self.next))
+        self.fx = QGraphicsOpacityEffect(self.stack)             # each step fades in instead of snapping
+        self.fx.setOpacity(1.0)
+        self.stack.setGraphicsEffect(self.fx)
+        self.fade = QPropertyAnimation(self.fx, b"opacity", self)
+        self.fade.setDuration(260)
+        self.fade.setStartValue(0.0)
+        self.fade.setEndValue(1.0)
+        self.fade.setEasingCurve(QEasingCurve.OutCubic)
+        self._first = True
 
         outer = QVBoxLayout(self)
         outer.addStretch(1)
@@ -2990,7 +3160,12 @@ class Tour(QWidget):
     def go(self, i: int) -> None:
         self.i = max(0, min(self.n - 1, i))
         self.stack.setCurrentIndex(self.i)
-        self.dots.set(self.i)
+        frac = (self.i + 1) / self.n
+        self.bar.set_value(frac, animate=not self._first)
+        self.pct.setText(f"{round(frac * 100)}%")
+        self.fade.stop()
+        self.fade.start()
+        self._first = False
         self.kicker.setText(f"STEP {self.i + 1} OF {self.n}  \u00b7  {self.TITLES[self.i].upper()}")
         self.back.setVisible(self.i > 0)
         self.skip.setVisible(self.i < self.n - 1)
@@ -3453,6 +3628,135 @@ class ToolkitPage(Page):
 
 
 
+class UpdateWidget(QFrame):
+    """Sidebar updater: checks the latest GitHub release at start and on click. 'Up to date' when there is nothing
+    new, otherwise a visible Update button. All logic lives in yt_chrono_updater.py; nothing here touches the engine."""
+    checked = Signal(object, str)                       # (CheckResult | None, error message)
+    installed = Signal(object, str)                     # (summary dict | None, error message)
+    progressed = Signal(float)
+
+    def __init__(self, window: "MainWindow"):
+        super().__init__()
+        self.win, self.result, self.busy = window, None, False
+        self.ua = f"{APP_NAME.replace(' ', '-')}/{GUI_VERSION}"
+        self.status = Pill("", "faint")
+        self.status.hide()
+        self.update_btn = button("", "primary", "download")
+        self.update_btn.clicked.connect(self.install)
+        self.update_btn.hide()
+        self.check_btn = button("Check for updates", "ghost", "refresh", "Look for a newer release on GitHub")
+        self.check_btn.clicked.connect(lambda: self.check(manual=True))
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(5)
+        self.bar.hide()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 0, 10, 0)
+        lay.setSpacing(6)
+        for w in (self.status, self.update_btn, self.bar, self.check_btn):
+            lay.addWidget(w)
+        self.checked.connect(self._on_checked)
+        self.installed.connect(self._on_installed)
+        self.progressed.connect(lambda v: self.bar.setValue(int(v * 1000)))
+
+    def current(self) -> str:
+        return updater.installed_version(HERE, GUI_VERSION)
+
+    # ---- check
+    def check(self, manual: bool = False) -> None:
+        if self.busy:
+            return
+        self.busy, self._manual = True, manual
+        self.check_btn.setEnabled(False)
+        self.check_btn.setText("Checking\u2026")
+        cur = self.current()
+
+        def work() -> None:
+            try:
+                self.checked.emit(updater.check_for_update(cur, self.ua), "")
+            except Exception as e:                                    # offline etc.: never crash the app
+                self.checked.emit(None, str(e) if isinstance(e, updater.UpdateError) else "Update check failed.")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_checked(self, res, err: str) -> None:
+        self.busy = False
+        self.check_btn.setEnabled(True)
+        self.check_btn.setText("Check for updates")
+        self.update_btn.hide()
+        if res is None:
+            if self._manual:                                           # a silent start-up check stays silent
+                self.status.set("Couldn't check", "amber")
+                self.status.show()
+                self.win.toast("warn", "Update check failed", err)
+            else:
+                self.status.hide()
+            return
+        self.result = res
+        if res.state == "available":
+            self.status.set(f"Update available \u00b7 v{res.latest.version}", "accent2")
+            self.status.show()
+            self.update_btn.setText(f"Update to v{res.latest.version}" if not FROZEN else "Open release page")
+            self.update_btn.show()
+        else:
+            self.status.set("Up to date" if res.state == "up_to_date" else "No release published yet", "green")
+            self.status.show()
+
+    # ---- install
+    def install(self) -> None:
+        res = self.result
+        if self.busy or not res or res.state != "available":
+            return
+        if FROZEN:                                                     # a packaged .exe can't replace itself
+            open_url(res.latest.page)
+            return
+        if self.win.job and self.win.job.isRunning():
+            self.win.toast("warn", "A command is running", "Wait for it to finish, then update.")
+            return
+        notes = (res.latest.notes or "").strip()
+        msg = (f"Update from v{res.current} to v{res.latest.version}?\n\nYour settings, data and sign-in files are kept. "
+               f"Replaced files are backed up first.")
+        if notes:
+            msg += "\n\nWhat's new:\n" + notes[:700] + ("\u2026" if len(notes) > 700 else "")
+        if QMessageBox.question(self.win, "Update", msg) != QMessageBox.Yes:
+            return
+        self.busy = True
+        self.update_btn.setEnabled(False)
+        self.check_btn.setEnabled(False)
+        self.update_btn.setText("Updating\u2026")
+        self.bar.setValue(0)
+        self.bar.show()
+        rel = res.latest
+
+        def work() -> None:
+            try:
+                out = updater.apply_update(HERE, rel, self.ua, progress=self.progressed.emit)
+                self.installed.emit(out, "")
+            except Exception as e:
+                self.installed.emit(None, str(e) if isinstance(e, updater.UpdateError) else "Update failed. Nothing was changed.")
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_installed(self, out, err: str) -> None:
+        self.busy = False
+        self.bar.hide()
+        self.check_btn.setEnabled(True)
+        if out is None:
+            self.update_btn.setEnabled(True)
+            self.update_btn.setText(f"Update to v{self.result.latest.version}")
+            self.win.toast("error", "Update failed", err)
+            return
+        self.status.set(f"Updated to v{out['version']}", "green")
+        self.update_btn.setEnabled(True)
+        self.update_btn.setText("Restart now")
+        self.update_btn.clicked.disconnect()
+        self.update_btn.clicked.connect(self.restart)
+        self.win.toast("success", "Update installed", "Restart to start using the new version.")
+
+    def restart(self) -> None:
+        updater.restart_app()
+        QApplication.instance().quit()
+
+
 class MainWindow(QMainWindow):
     PAGES = [("dashboard", "Dashboard", "dashboard"), ("playlist", "Playlist", "playlist"), ("review", "Review", "review"),
              ("console", "Console", "console"), ("reports", "Reports", "report"), ("toolkit", "Toolkit", "folder"),
@@ -3468,7 +3772,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setWindowIcon(app_icon())
         self.resize(1320, 860)
-        self.setMinimumSize(1060, 700)
+        self.setMinimumSize(1100, 740)
         self.setAcceptDrops(True)
         root = QWidget()
         root.setObjectName("root")
@@ -3479,17 +3783,17 @@ class MainWindow(QMainWindow):
 
         side = QFrame()
         side.setObjectName("sidebar")
-        side.setFixedWidth(216)
+        side.setFixedWidth(260)
         sl = QVBoxLayout(side)
-        sl.setContentsMargins(6, 18, 6, 14)
+        sl.setContentsMargins(6, 18, 6, 12)
         sl.setSpacing(2)
         logo = QLabel()
-        logo.setPixmap(app_icon().pixmap(34, 34))
+        logo.setPixmap(app_icon().pixmap(40, 40))
         title = label("Chrono Archive", obj="h2")
         sub = label("Mission control", "faint")
-        sub.setFont(ui_font(11))
-        sl.addLayout(hbox(10, logo, vbox(title, sub, spacing=0), None, spacing=10, margins=(6, 0, 0, 0)))
-        sl.addSpacing(18)
+        sub.setFont(ui_font(12))
+        sl.addLayout(hbox(10, logo, vbox(title, sub, spacing=0), None, spacing=10, margins=(10, 0, 0, 0)))
+        sl.addSpacing(16)
         self.grp = QButtonGroup(self)
         for key, text, icon in self.PAGES:
             b = NavButton(icon, text)
@@ -3498,19 +3802,21 @@ class MainWindow(QMainWindow):
             self.nav[key] = b
             sl.addWidget(b)
             if key == "reports":
-                sl.addSpacing(10)
+                sl.addSpacing(8)
+        sl.addSpacing(10)
+        sl.addWidget(CreditsCard())                        # "Built by @quonkies", right under the buttons
         sl.addStretch()
         self.job_pill = Pill("Idle", "faint")
         self.theme_btn = button("", "ghost", "sun", "Toggle dark / light  (Ctrl+T)")
         self.theme_btn.clicked.connect(lambda: self.set_theme("light" if T.name == "dark" else "dark"))
         sl.addLayout(hbox(10, self.job_pill, None, self.theme_btn, spacing=6))
-        ver = label(f"GUI {GUI_VERSION}  \u00b7  engine {engine.__version__}", "faint")
-        ver.setFont(ui_font(10))
+        eng_v = ".".join(str(engine.__version__).split(".")[:2])          # 1.1.0 -> 1.1
+        gui_v = str(GUI_VERSION).split(".")[0]                             # 2.0.0 -> 2
+        ver = label(f"GUI v{gui_v}  \u00b7  engine v{eng_v}", "faint")
+        ver.setFont(ui_font(11))
         sl.addWidget(ver, 0, Qt.AlignHCenter)
-        credits = button("Built by @quonkies", "ghost", "", "Open @quonkies on Twitter / X")
-        credits.setFont(ui_font(10, 600))
-        credits.clicked.connect(lambda: open_url("https://twitter.com/quonkies"))
-        sl.addWidget(credits, 0, Qt.AlignHCenter)
+        self.updater = UpdateWidget(self)
+        sl.addWidget(self.updater)
 
         for cls, key in ((DashboardPage, "dashboard"), (PlaylistPage, "playlist"), (ReviewPage, "review"),
                          (ConsolePage, "console"), (ReportsPage, "reports"), (ToolkitPage, "toolkit"), (SetupPage, "setup"), (SettingsPage, "settings")):
@@ -3535,6 +3841,7 @@ class MainWindow(QMainWindow):
         self.refresh()
         self.goto("dashboard", animate=False)
         QTimer.singleShot(300, self._first_run)
+        QTimer.singleShot(1500, self.updater.check)              # look for a new release at every start (silent)
 
     # ---- first-run tour
     def _first_run(self) -> None:
