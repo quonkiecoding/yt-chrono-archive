@@ -11,13 +11,15 @@ What it gives you
   * Review      - videos without a usable date, with one-click date suggestions saved as overrides
   * Console     - live log of whatever is running, progress bar, counters and a safe Stop button
   * Reports     - the dry-run / final reports rendered in-app, plus quick access to every data file
+  * Upload      - upload a folder of videos 15 at a time (up to a daily cap of 100), then move each finished file into an
+                  "uploaded" sub-folder. Scan first (nothing is sent), then approve. Needs a channel with full feature access
   * Setup       - health check, Google sign-in, drag-and-drop your client_secret.json onto the window
   * Settings    - playlist name, privacy filter, quota, folders, dark / light theme, live hue sliders for accent + background colour
 
 Safety is unchanged: the GUI runs the engine's own commands, so a sync is always a read-only dry run and
 changing your playlist always needs your explicit approval of the plan (code shown in the approval dialog).
 
-Shortcuts:  Ctrl+1..7 pages   Ctrl+R sync   F5 refresh   Ctrl+F search playlist   Ctrl+T toggle theme
+Shortcuts:  Ctrl+1..9 pages   Ctrl+R sync   F5 refresh   Ctrl+F search playlist   Ctrl+T toggle theme
 """
 from __future__ import annotations
 
@@ -506,6 +508,10 @@ def draw_icon(p: QPainter, name: str, rect: QRectF, color, width: float = 1.9) -
     elif name == "refresh":
         p.drawArc(QRectF(4.5, 4.5, 15, 15), 60 * 16, 270 * 16)
         poly([(17, 2.5), (19.8, 7.5), (14, 7.6)], fill=True)
+    elif name == "upload":
+        p.drawLine(P(12, 16), P(12, 4.5))
+        poly([(7, 9), (12, 4), (17, 9)])
+        p.drawLine(P(5, 20), P(19, 20))
     elif name == "download":
         p.drawLine(P(12, 4), P(12, 15))
         poly([(7, 11), (12, 16), (17, 11)])
@@ -1082,12 +1088,18 @@ class _AvatarLoader(QObject):
 
 
 class CreditsCard(QAbstractButton):
-    """"Built by @quonkies" with the profile picture from X. The picture is downloaded once in the background and
-    cached in data/; until it arrives (or if the computer is offline) a monogram is drawn. Nothing else is sent."""
+    """"Built by @quonkies" with the profile picture from X. The picture is fetched again at EVERY start (so a new
+    profile picture shows up right away) and cached in data/ only as the offline fallback; until it arrives, or if
+    the computer is offline, the cached picture (or a monogram) is drawn. Nothing else is sent."""
     HANDLE, URL = "quonkies", "https://x.com/quonkies"
-    AVATAR_URLS = ("https://unavatar.io/x/quonkies?fallback=false", "https://unavatar.io/twitter/quonkies?fallback=false")
+    # unavatar.io mirrors the live X profile picture. `ttl=1h` keeps its own cache short; the changing `t=` makes
+    # every launch ask for a fresh copy instead of an old cached one.
+    AVATAR_URLS = ("https://unavatar.io/x/quonkies?fallback=false&ttl=1h&t={t}",
+                   "https://unavatar.io/twitter/quonkies?fallback=false&ttl=1h&t={t}",
+                   "https://unavatar.io/x/quonkies?fallback=false",
+                   "https://unavatar.io/twitter/quonkies?fallback=false")
     CACHE = HERE / "data" / "avatar_quonkies.img"
-    MAX_AGE = 7 * 24 * 3600                                # refresh the picture once a week
+    ATTEMPTS = 3                                           # a flaky connection at start-up gets a few tries
 
     def __init__(self):
         super().__init__()
@@ -1097,19 +1109,42 @@ class CreditsCard(QAbstractButton):
         self.setToolTip("Open @quonkies on X")
         self.clicked.connect(lambda: open_url(self.URL))
         self.avatar: Optional[QPixmap] = None
+        self._cached: Optional[bytes] = None
         self.loader = _AvatarLoader()
         self.loader.loaded.connect(self._set_avatar)
         try:
             if self.CACHE.exists():
-                self._set_avatar(self.CACHE.read_bytes(), save=False)
+                self._cached = self.CACHE.read_bytes()
+                self._set_avatar(self._cached, save=False)        # shown instantly, replaced as soon as the fresh one lands
         except OSError:
             pass
+        threading.Thread(target=self._download, daemon=True).start()   # every start, not once a week
+
+    @staticmethod
+    def _is_image(data: bytes) -> bool:
+        return data[:8].startswith(b"\x89PNG") or data[:3] == b"\xff\xd8\xff" or data[:4] == b"RIFF" or data[:3] == b"GIF"
+
+    def _download(self) -> None:
+        import urllib.request
         try:
-            stale = (not self.CACHE.exists()) or time.time() - self.CACHE.stat().st_mtime > self.MAX_AGE
-        except OSError:
-            stale = True
-        if stale:
-            threading.Thread(target=self._download, daemon=True).start()
+            ctx = updater._ssl_context()                    # certifi bundle: works in the packaged .exe too
+        except Exception:
+            ctx = None
+        stamp = int(time.time() // 600)
+        for attempt in range(self.ATTEMPTS):
+            for url in self.AVATAR_URLS:
+                try:
+                    req = urllib.request.Request(url.format(t=stamp), headers={
+                        "User-Agent": f"{APP_NAME.replace(' ', '-')}/{GUI_VERSION}", "Accept": "image/*", "Cache-Control": "no-cache"})
+                    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                        data = resp.read(3_000_000)
+                    if len(data) > 200 and self._is_image(data):
+                        if data != self._cached:            # unchanged picture: nothing to redraw or rewrite
+                            self.loader.loaded.emit(data)
+                        return
+                except Exception:                           # offline, blocked, handle missing: try the next source
+                    continue
+            time.sleep(2 + attempt * 3)
 
     def sizeHint(self) -> QSize:
         return QSize(236, 66)
@@ -1132,6 +1167,7 @@ class CreditsCard(QAbstractButton):
         if not pm.loadFromData(data) or pm.isNull():
             return
         self.avatar = pm.scaled(96, 96, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        self._cached = data
         if save:
             try:
                 self.CACHE.parent.mkdir(parents=True, exist_ok=True)
@@ -1339,7 +1375,10 @@ DEFAULTS = dict(theme="dark", data_dir=str(HERE / "data"), secrets_dir=str(HERE 
                 playlist_title=engine.DEFAULT_TITLE, playlist_privacy="private", use_playlist="", title_sort="natural",
                 only_privacy=["private", "unlisted", "public"], remove_duplicates=False, write_delay=0.5,
                 daily_quota=engine.DEFAULT_DAILY_QUOTA, open_browser=True, delimiter="comma", verbose=False,
-                confetti=True, onboarded=False, **COLOR_DEFAULTS)
+                confetti=True, onboarded=False,
+                upload_folder="", upload_privacy="private", upload_kids="default", upload_batch=engine.UPLOAD_BATCH_SIZE,
+                upload_daily=engine.UPLOAD_DAILY_LIMIT, upload_pause=int(engine.UPLOAD_BATCH_PAUSE), upload_fix_dates=True,
+                **COLOR_DEFAULTS)
 
 
 class GuiSettings(dict):
@@ -1444,6 +1483,7 @@ class Snapshot:
         self.waiting = self.ops
         q = self.state.get("quota") or {}
         self.quota_used = q.get("units", 0) if q.get("day") == engine.pacific_day() else 0
+        self._load_upload(st)
         if not plan:
             self.status = ("Not scanned yet", "muted")
         elif fresh and not ver.get("consistent", True):
@@ -1452,6 +1492,39 @@ class Snapshot:
             self.status = (f"{self.waiting} waiting to apply", "amber")
         else:
             self.status = ("Playlist in sync", "green")
+
+    def _load_upload(self, st) -> None:
+        """What the Upload page shows: the plan from `upload-scan`, merged with what `upload` has done since."""
+        self.up_plan = self._json(st.upload_plan) or {}
+        state = self._json(st.upload_state) or {}
+        self.up_plan_id = self.up_plan.get("plan_id", "")
+        count = state.get("count") or {}
+        self.up_today = int(count.get("attempts", 0)) if count.get("day") == engine.pacific_day() else 0
+        done, bad = state.get("uploaded") or {}, state.get("failed") or {}
+        self.up_total, self.up_blocked = len(done), engine.parse_blocked(state.get("blocked_until", ""))
+        self.up_runs = state.get("runs") or []
+        self.up_rows, folder = [], Path(self.up_plan.get("folder", "") or ".")
+        waiting = failed = 0
+        for f in self.up_plan.get("files", []):
+            sig = engine.file_signature(f["name"], int(f["size"]), int(f["mtime_ns"]))
+            path, note = folder / f["name"], f.get("warning", "")
+            if sig in done:
+                status = "Uploaded"
+                note = "https://youtu.be/" + str(done[sig].get("video_id", ""))
+            elif sig in bad:
+                status, note, failed = "Failed", str(bad[sig]), failed + 1
+            elif not path.is_file():
+                status = "Missing"
+            else:
+                try:
+                    info = path.stat()
+                    changed = info.st_size != int(f["size"]) or info.st_mtime_ns != int(f["mtime_ns"])
+                except OSError:
+                    changed = True
+                status = "Changed" if changed else "Waiting"
+                waiting += 0 if changed else 1
+            self.up_rows.append(dict(date=f.get("date", ""), title=f["title"], size=int(f["size"]), status=status, note=note))
+        self.up_waiting, self.up_failed = waiting, failed
 
     @staticmethod
     def _json(path: Path):
@@ -1527,7 +1600,7 @@ class Job(QThread):
 
         for name in ("get_my_channel", "list_upload_refs", "get_video_details", "list_my_playlists", "list_playlist_items",
                      "list_playlist_items_patient", "create_playlist", "insert_playlist_item", "move_playlist_item",
-                     "delete_playlist_item"):
+                     "delete_playlist_item", "upload_video"):
             orig = getattr(gw, name, None)
             if orig is not None:
                 def wrapped(*a, _o=orig, **k):
@@ -1576,9 +1649,9 @@ class Job(QThread):
 LINE_STYLES = [
     (re.compile(r"FAILED|SETUP NEEDED|SIGN-IN PROBLEM|SOMETHING WENT WRONG|\[MISSING\]|\[missing\]|\[ERROR\]|PROBLEMS|API error"), "red"),
     (re.compile(r"WARNING|\[warn\]|temporary|note:|NOT done|quota is used up|Hit the daily"), "amber"),
-    (re.compile(r"^\[\d+\]\s+added|\[ok\]|Signed in|Nothing to do|Sign-in saved"), "green"),
+    (re.compile(r"^\[\d+\]\s+(added|uploaded)|\[ok\]|Signed in|Nothing to do|Sign-in saved"), "green"),
     (re.compile(r"^\[\d+\]\s+moved|^\[\d+\]\s+removed"), "blue"),
-    (re.compile(r"PLAN ID|DRY RUN|STOPPED|^={5,}"), "accent2"),
+    (re.compile(r"PLAN ID|DRY RUN|STOPPED|^={5,}|^---\s+Batch"), "accent2"),
     (re.compile(r"^\s{2}[0-9 ]+  \d{4}-\d{2}-\d{2}"), "muted"),
 ]
 
@@ -1598,6 +1671,8 @@ STOP_TEXT = {"complete": ("Completed", "green"), "limit": ("Reached your limit",
              "quota": ("Daily quota reached", "amber"), "max_units": ("Unit cap reached", "amber"),
              "manual_sort": ("Needs Manual sort", "red"), "mismatch": ("Stopped: mismatch", "red"),
              "unexpected_position": ("Stopped: unexpected position", "red"), "api_trouble": ("YouTube trouble", "amber"),
+             "daily_limit": ("Daily cap reached", "amber"), "channel_limit": ("Channel limit reached", "amber"),
+             "blocked": ("Blocked until tomorrow", "amber"),
              "failures": ("Repeated failures", "red"), "interrupted": ("Stopped by you", "muted")}
 
 
@@ -2273,9 +2348,11 @@ class ConsolePage(Page):
         self.stats: dict = {}
         stat_row = QHBoxLayout()
         stat_row.setSpacing(12)
+        self.stat_labels: dict = {}
         for key, text, col in (("added", "ADDED", "green"), ("moved", "MOVED", "blue"), ("failed", "FAILED", "red"), ("units", "QUOTA UNITS", "amber")):
             num = CountLabel(22)
             lab = label(text, "section")
+            self.stat_labels[key] = lab
             box = QVBoxLayout()
             box.setSpacing(0)
             box.addWidget(lab)
@@ -2327,6 +2404,10 @@ class ConsolePage(Page):
         self.t0 = 0.0
 
     def begin(self, label_text: str, determinate: bool) -> None:
+        up = label_text.startswith("Upload")                 # the counters mean something else while uploading
+        for key, text in zip(("added", "moved", "failed", "units"),
+                             ("UPLOADED", "BATCH", "FAILED", "TODAY") if up else ("ADDED", "MOVED", "FAILED", "QUOTA UNITS")):
+            self.stat_labels[key].setText(text)
         self.title.setText(label_text)
         self.sub.setText("Running \u2014 you can switch pages; this keeps going.")
         self.pill.set("Running", "accent2", pulse=True)
@@ -2770,11 +2851,11 @@ from PySide6.QtWidgets import QLayout as QLayout_  # noqa: E402
 class HealthRow(QFrame):
     STATES = {"ok": ("check", "green"), "warn": ("warn", "amber"), "bad": ("warn", "red"), "idle": ("dot", "faint")}
 
-    def __init__(self, title: str):
+    def __init__(self, title: str, num: int = 0):
         super().__init__()
         self.setObjectName("cardflat")
         self.badge = IconBadge("dot", "faint", 34)
-        self.title = label(title)
+        self.title = label(f"{num}.  {title}" if num else title)
         self.title.setFont(ui_font(14, 650))
         self.detail = label("", "muted", wrap=True)
         self.actions = QHBoxLayout()
@@ -2804,12 +2885,75 @@ class _NetProbe(QObject):
     result = Signal(bool, str)
 
 
+class StepNumber(QWidget):
+    """Small numbered circle for the how-to list."""
+
+    def __init__(self, n: int):
+        super().__init__()
+        self.n = n
+        self.setFixedSize(26, 26)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(T("accent", 0.18))
+        p.drawEllipse(QRectF(self.rect()))
+        p.setPen(T("accent"))
+        p.setFont(ui_font(12, 650))
+        p.drawText(QRectF(self.rect()), Qt.AlignCenter, str(self.n))
+
+
+class SetupHero(QFrame):
+    """Top of the Setup page: where you are, how far to go, and ONE button for the next thing to do."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("card")
+        self.badge = IconBadge("shield", "accent", 46)
+        self.title = label("", obj="h2")
+        self.sub = label("", "muted", wrap=True)
+        self.count = label("", "muted")
+        self.bar = SmoothProgress()
+        self.action = button("", "primary")
+        self._cb = None
+        self.action.clicked.connect(lambda: self._cb() if self._cb else None)
+        text = QVBoxLayout()
+        text.setSpacing(3)
+        text.addWidget(self.title)
+        text.addWidget(self.sub)
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        top.addWidget(self.badge, 0, Qt.AlignTop)
+        top.addLayout(text, 1)
+        top.addWidget(self.action, 0, Qt.AlignVCenter)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(12)
+        lay.addLayout(top)
+        lay.addWidget(self.bar)
+        lay.addWidget(self.count)
+
+    def show_state(self, key: str, icon: str, title: str, sub: str, frac: float, count: str, action: str = "", cb=None) -> None:
+        self.badge._icon, self.badge._key = icon, key
+        self.badge.update()
+        self.title.setText(title)
+        self.sub.setText(sub)
+        self.count.setText(count)
+        self.bar.set_value(frac)
+        self._cb = cb
+        self.action.setVisible(bool(action))
+        self.action.setText(action)
+
+
 class SetupPage(Page):
     def __init__(self, win):
         super().__init__(win)
-        self.r_py, self.r_pkg = HealthRow("Python"), HealthRow("Required packages")
-        self.r_client, self.r_read = HealthRow("Google OAuth client"), HealthRow("Sign-in \u00b7 read-only")
-        self.r_write, self.r_net = HealthRow("Sign-in \u00b7 write access"), HealthRow("Connection to Google")
+        self._probed = False
+        self.hero = SetupHero()
+        self.r_prog = HealthRow("This program")
+        self.r_client, self.r_read = HealthRow("Google credentials", 1), HealthRow("Sign in with Google", 2)
+        self.r_write, self.r_net = HealthRow("Write access  (optional, later)", 3), HealthRow("Connection to Google")
         imp = button("Import client_secret.json\u2026", "primary", "download")
         imp.clicked.connect(self._import)
         self.r_client.add_button(imp)
@@ -2824,28 +2968,51 @@ class SetupPage(Page):
         self.r_net.add_button(b)
         doctor = button("Run full check", "", "shield", "Runs the engine's own `doctor` command and shows it in the Console")
         doctor.clicked.connect(win.start_doctor)
-        guided = button("Guided setup", "primary", "play", "Step-by-step help with the Google credentials")
+        guided = button("Guided setup", "", "play", "Step-by-step help with the Google credentials")
         guided.clicked.connect(lambda: win.open_tour(0))
 
         steps = QVBoxLayout()
-        steps.setSpacing(8)
-        steps.addWidget(label("Get your free Google credentials (about 2 minutes, once)", obj="h2"))
-        for n, text in enumerate(("Create a Google Cloud project (free).", "Enable the YouTube Data API v3 for it.",
-                                  "OAuth consent screen \u2192 External; add yourself under Test users.",
-                                  "Credentials \u2192 Create credentials \u2192 OAuth client ID \u2192 Desktop app.",
-                                  "Download the JSON, then drop it on this window (or press Import).",
-                                  "Press Sign in. Google warns the app is unverified: Advanced \u2192 Go to your app."), 1):
-            steps.addWidget(label(f"{n}.  {text}", "muted", wrap=True))
-        links = hbox(button("Google Cloud Console", "", "external"), button("Enable the API", "", "external"), None, spacing=8)
+        steps.setSpacing(10)
+        steps.addLayout(hbox(label("How to get your free Google credentials", obj="h2"), None,
+                             label("about 2 minutes, once", "muted")))
+        for n, (head, text) in enumerate((
+                ("Create a Google Cloud project", "Free. Any name works."),
+                ("Enable the YouTube Data API v3", "Search for it in the API library and press Enable."),
+                ("Set up the consent screen", "Choose External, then add your own Google account under Test users."),
+                ("Create an OAuth client ID", "Credentials \u2192 Create credentials \u2192 OAuth client ID \u2192 Desktop app."),
+                ("Download the JSON file", "Drop it on this window, or press Import above."),
+                ("Sign in", "Google warns that the app is unverified: Advanced \u2192 Go to your app. That is expected."),
+        ), 1):
+            col = QVBoxLayout()
+            col.setSpacing(0)
+            t = label(head)
+            t.setFont(ui_font(13, 650))
+            col.addWidget(t)
+            col.addWidget(label(text, "muted", wrap=True))
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            row.addWidget(StepNumber(n), 0, Qt.AlignTop)
+            row.addLayout(col, 1)
+            steps.addLayout(row)
+        links = hbox(button("Open Google Cloud Console", "", "external"), button("Open the YouTube API page", "", "external"), None, spacing=8)
         links.itemAt(0).widget().clicked.connect(lambda: open_url("https://console.cloud.google.com/"))
         links.itemAt(1).widget().clicked.connect(lambda: open_url("https://console.cloud.google.com/apis/library/youtube.googleapis.com"))
+        steps.addSpacing(4)
         steps.addLayout(links)
+
         inner = QWidget()
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(30, 26, 30, 30)
         lay.setSpacing(12)
-        lay.addLayout(self.header("Setup & health", "Everything the tool needs, checked live", guided, doctor))
-        for r in (self.r_py, self.r_pkg, self.r_client, self.r_read, self.r_write, self.r_net):
+        lay.addLayout(self.header("Setup", "Get ready in a couple of minutes, checked live", guided, doctor))
+        lay.addWidget(self.hero)
+        lay.addSpacing(6)
+        lay.addWidget(label("YOUR GOOGLE ACCOUNT", "section"))
+        for r in (self.r_client, self.r_read, self.r_write):
+            lay.addWidget(r)
+        lay.addSpacing(6)
+        lay.addWidget(label("CHECKS", "section"))
+        for r in (self.r_prog, self.r_net):
             lay.addWidget(r)
         lay.addSpacing(8)
         lay.addWidget(card(steps))
@@ -2855,7 +3022,7 @@ class SetupPage(Page):
         outer.addWidget(self.scrolling(inner))
         self.net = _NetProbe()
         self.net.result.connect(lambda ok, msg: self.r_net.set("ok" if ok else "warn", msg))
-        self.r_net.set("idle", "Not tested yet")
+        self.r_net.set("idle", "Checking\u2026")
 
     def probe(self) -> None:
         self.r_net.set("idle", "Testing\u2026")
@@ -2875,27 +3042,52 @@ class SetupPage(Page):
             self.win.import_client_secret(Path(path))
 
     def refresh(self, s: Snapshot) -> None:
-        py_ok = sys.version_info >= (3, 9)
-        self.r_py.set("ok" if py_ok else "bad", f"Python {sys.version.split()[0]}" + ("" if py_ok else "  (3.9 or newer is required)"))
+        py_ok = FROZEN or sys.version_info >= (3, 9)
         missing = []
         for pkg in ("google-api-python-client", "google-auth", "google-auth-oauthlib", "google-auth-httplib2"):
             try:
                 importlib.metadata.version(pkg)
             except importlib.metadata.PackageNotFoundError:
                 missing.append(pkg)
-        self.r_pkg.set("ok" if not missing else "bad", "Google API client libraries installed" if not missing else
-                       "Missing: " + ", ".join(missing) + "   \u2192   pip install -r requirements.txt")
+        prog_ok = py_ok and not missing
+        if prog_ok:
+            self.r_prog.set("ok", "Everything it needs is built in. Nothing to install." if FROZEN else
+                            f"Python {sys.version.split()[0]} and the Google libraries are installed")
+        elif not py_ok:
+            self.r_prog.set("bad", f"Python {sys.version.split()[0]} is too old (3.9 or newer is required)")
+        else:
+            self.r_prog.set("bad", "Missing: " + ", ".join(missing) + ("   \u2192   this build is incomplete; rebuild it with build\\build_exe.bat"
+                                                                      if FROZEN else "   \u2192   pip install -r requirements.txt"))
         if not s.client_ok:
-            self.r_client.set("bad", f"Not found: {s.st.client_secret}")
+            self.r_client.set("bad", f"Not added yet. Expected at {s.st.client_secret}")
         elif s.client_kind != "installed":
             self.r_client.set("warn", f"Found, but its type is '{s.client_kind}'. Expected a Desktop app client; re-download if sign-in fails.")
         else:
-            self.r_client.set("ok", f"Desktop app client found at {s.st.client_secret}")
+            self.r_client.set("ok", "Desktop app client found")
         self.r_read.set("ok" if s.token_read else "idle", "Signed in. Used for every dry run; it cannot change anything." if s.token_read
-                        else "Not signed in yet. Needs the client file first." if not s.client_ok else "Not signed in yet.")
+                        else "Needs the credentials file first." if not s.client_ok else "Not signed in yet. Press Sign in.")
         self.r_write.set("ok" if s.token_write else "idle", "Granted. Used only when you apply a plan." if s.token_write
                          else "Not needed until you apply a plan; Apply asks for it automatically.")
-        self.r_read.setEnabled(True)
+        done = int(bool(s.client_ok)) + int(bool(s.token_read))
+        if not prog_ok:
+            self.hero.show_state("red", "warn", "This program is incomplete", "A required part is missing. Run the full check for details.",
+                                 0.0, "Fix this first", "Run full check", self.win.start_doctor)
+        elif not s.client_ok:
+            self.hero.show_state("accent", "download", "Step 1 of 2: add your Google credentials",
+                                 "Download the OAuth client file from Google Cloud (guide below), then drop it on this window or import it here.",
+                                 done / 2, "0 of 2 steps done", "Import client_secret.json\u2026", self._import)
+        elif not s.token_read:
+            self.hero.show_state("accent", "key", "Step 2 of 2: sign in with Google",
+                                 "A browser window opens. If Google warns the app is unverified, choose Advanced \u2192 Go to your app. This sign-in is read-only.",
+                                 done / 2, "1 of 2 steps done", "Sign in", lambda: self.win.start_auth(False))
+        else:
+            self.hero.show_state("green", "check", "You're all set",
+                                 "Dry runs work now." + (" Write access is granted too." if s.token_write
+                                                         else " Write access is only requested later, when you apply a plan."),
+                                 1.0, "2 of 2 steps done", "Open dashboard", lambda: self.win.goto("dashboard"))
+        if not self._probed:                                # test the connection once, automatically
+            self._probed = True
+            self.probe()
 
     def retheme(self) -> None:
         for b_ in self.findChildren(QPushButton):
@@ -3340,6 +3532,268 @@ class ApplyDialog(QDialog):
         return dict(limit=limit, max_units=self.cap_n.value() if self.cap.isChecked() else 0, retry=self.retry.isChecked())
 
 
+# --------------------------------------------------------------------------------------------------- upload
+class UploadDialog(QDialog):
+    """The one place where uploading is approved. Mirrors the CLI's `upload --approve <PLAN ID>`."""
+
+    def __init__(self, s: Snapshot, parent, first_time: bool):
+        super().__init__(parent)
+        self.setWindowTitle("Approve this upload")
+        self.setMinimumWidth(620)
+        g, plan = parent.gs, s.up_plan
+        n, cap, batch = s.up_waiting, int(g["upload_daily"]), int(g["upload_batch"])
+        left = max(0, cap - s.up_today)
+        today = min(n, left)
+        days = (-(-n // max(1, cap))) if left == 0 else (1 if n <= left else 1 + -(-(n - left) // max(1, cap)))
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(26, 24, 26, 22)
+        lay.setSpacing(14)
+        lay.addLayout(hbox(IconBadge("upload", "green", 42), vbox(label("Upload these videos?", obj="h2"),
+                      label("Nothing is sent until you press Approve.", "muted"), spacing=0), None, spacing=14))
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(24)
+        grid.setVerticalSpacing(10)
+        facts = [("Plan ID", s.up_plan_id), ("Folder", str(plan.get("folder", ""))),
+                 ("Privacy", str(plan.get("privacy", "private"))), ("Videos to upload", str(n)),
+                 ("Today", f"{s.up_today} of {cap} used" + (f" \u00b7 sends up to {today}" if n else "")),
+                 ("Batches", f"{batch} at a time, {g['upload_pause']} s pause between batches"),
+                 ("Estimate", f"about {days} day{'s' if days != 1 else ''}" + (" (starting after the daily reset)" if left == 0 else ""))]
+        for i, (k, v) in enumerate(facts):
+            kl = label(k, "muted")
+            kl.setMinimumHeight(22)
+            grid.addWidget(kl, i, 0)
+            lv = label(v, wrap=True)
+            lv.setFont(mono_font(13) if k == "Plan ID" else ui_font(13, 600))
+            grid.addWidget(lv, i, 1)
+        grid.setColumnStretch(1, 1)
+        lay.addWidget(card(grid, "cardflat", (16, 12, 16, 12)))
+        lay.addWidget(label("HOW MUCH THIS RUN", "section"))
+        self.r_test = QRadioButton("Test run \u2014 upload 1 video, then check it in YouTube Studio")
+        self.r_all = QRadioButton(f"Everything in the plan, {batch} at a time (stops at the daily cap; run again to continue)")
+        (self.r_test if first_time else self.r_all).setChecked(True)
+        lay.addWidget(self.r_test)
+        lay.addWidget(self.r_all)
+        self.retry = QCheckBox(f"Also retry the {s.up_failed} video(s) that failed earlier")
+        self.retry.setVisible(bool(s.up_failed))
+        lay.addWidget(self.retry)
+        self.same_titles = QCheckBox("Also send files whose title already exists on my channel (normally held back so nothing is uploaded twice)")
+        lay.addWidget(self.same_titles)
+        note = label("Each file is moved into an \u201cuploaded\u201d folder inside your video folder as soon as YouTube has "
+                     "accepted it, so you can keep it or delete it. Your channel needs full feature access (verified phone "
+                     "number): without it YouTube\u2019s own daily upload limit is far lower than your cap and the run "
+                     "stops early.", "faint", wrap=True)
+        note.setFont(ui_font(11))
+        lay.addWidget(note)
+        self.access = QCheckBox("My channel has full feature access (phone number verified)")
+        verify = button("Verify now", "ghost", "external", "Opens youtube.com/verify")
+        verify.clicked.connect(lambda: open_url("https://www.youtube.com/verify"))
+        lay.addLayout(hbox(self.access, verify, None))
+        self.ok = QCheckBox("I have looked over the list on the Upload page and approve it")
+        lay.addWidget(self.ok)
+        self.go = button("Approve && upload", "success", "upload")
+        self.go.setEnabled(False)
+        cancel = button("Cancel", "ghost")
+        for box in (self.access, self.ok):
+            box.toggled.connect(lambda _c: self.go.setEnabled(self.access.isChecked() and self.ok.isChecked()))
+        self.go.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        lay.addLayout(hbox(None, cancel, self.go, spacing=10))
+
+    def options(self) -> dict:
+        return dict(limit=1 if self.r_test.isChecked() else 0, retry=self.retry.isChecked(),
+                    same_titles=self.same_titles.isChecked())
+
+
+class UploadPage(Page):
+    """Upload the videos of a folder 15 at a time (up to the daily cap), then file them into 'uploaded'."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        gs = win.gs
+        self._building = True
+        warn = QFrame()
+        warn.setObjectName("banner")
+        wl = QHBoxLayout(warn)
+        wl.setContentsMargins(18, 12, 12, 12)
+        wl.addWidget(label("Your channel needs full feature access for this to work. Verify the phone number at "
+                           "youtube.com/verify (Studio \u2192 Settings \u2192 Channel \u2192 Feature eligibility). Without it YouTube\u2019s "
+                           "daily upload limit is far lower than 100 and you will hit it fast. YouTube does not publish the exact "
+                           "limit of a channel; the run stops cleanly when YouTube says it is reached.", wrap=True), 1)
+        vb = button("Verify phone", "", "external", "Opens youtube.com/verify")
+        vb.clicked.connect(lambda: open_url("https://www.youtube.com/verify"))
+        wl.addWidget(vb)
+
+        self.c_wait = StatCard("Waiting", "upload", "amber")
+        self.c_today = StatCard("Uploaded today", "check", "green")
+        self.c_total = StatCard("Uploaded in total", "folder", "blue")
+        self.c_fail = StatCard("Failed", "warn", "red")
+        cards = QHBoxLayout()
+        cards.setSpacing(14)
+        for c in (self.c_wait, self.c_today, self.c_total, self.c_fail):
+            cards.addWidget(c)
+
+        self.folder = QLineEdit(str(gs["upload_folder"]))
+        self.folder.setPlaceholderText("Folder with the videos to upload \u2026")
+        browse, opener = button("Browse", "", "folder"), button("Open", "ghost", "external", "Open the folder")
+        browse.clicked.connect(self._browse)
+        opener.clicked.connect(lambda: self.folder.text().strip() and open_path(Path(self.folder.text().strip())))
+        self.privacy = QComboBox()
+        for key, text in (("private", "Private"), ("unlisted", "Unlisted"), ("public", "Public")):
+            self.privacy.addItem(text, key)
+        self.kids = QComboBox()
+        for key, text in (("default", "Use my channel\u2019s default"), ("no", "No, not made for kids"), ("yes", "Yes, made for kids")):
+            self.kids.addItem(text, key)
+        self.batch = QSpinBox()
+        self.batch.setRange(1, 50)
+        self.batch.setSuffix(" videos")
+        self.daily = QSpinBox()
+        self.daily.setRange(1, 1000)
+        self.daily.setSuffix(" per day")
+        self.pause = QSpinBox()
+        self.pause.setRange(0, 3600)
+        self.pause.setSuffix(" seconds")
+        self.fixdates = QCheckBox("Write dates in the title as YYYY MM DD (2026-12-13 \u2192 2026 12 13)")
+        for w in (self.privacy, self.kids):
+            w.currentIndexChanged.connect(self._store)
+        for w in (self.batch, self.daily, self.pause):
+            w.valueChanged.connect(self._store)
+        self.folder.editingFinished.connect(self._store)
+        self.fixdates.toggled.connect(self._store)
+        g = QGridLayout()
+        g.setHorizontalSpacing(16)
+        g.setVerticalSpacing(10)
+        g.setColumnStretch(1, 1)
+        g.setColumnStretch(3, 1)
+        g.addWidget(label("Folder"), 0, 0)
+        g.addLayout(hbox(self.folder, browse, opener, spacing=8), 0, 1, 1, 3)
+        for r, (left, right) in enumerate((((" Privacy", self.privacy), ("Made for kids", self.kids)),
+                                           (("Batch size", self.batch), ("Daily cap", self.daily)),
+                                           (("Pause between batches", self.pause), None)), 1):
+            g.addWidget(label(left[0].strip()), r, 0)
+            g.addWidget(left[1], r, 1)
+            if right:
+                g.addWidget(label(right[0]), r, 2)
+                g.addWidget(right[1], r, 3)
+        g.addWidget(self.fixdates, 3, 2, 1, 2)
+        note = label("The titles come from the file names, and this tool sorts by the YYYY MM DD date in the title, so name files "
+                     "like \u201c2026 12 13 Family trip.mp4\u201d. Only files directly in the folder are uploaded, never sub-folders.",
+                     "faint", wrap=True)
+        note.setFont(ui_font(11))
+        box = QVBoxLayout()
+        box.setSpacing(12)
+        box.addLayout(g)
+        box.addWidget(note)
+
+        self.scan_btn = button("Scan folder", "", "refresh", "Lists what would be uploaded. Nothing is sent.")
+        self.go_btn = button("Approve && upload\u2026", "primary", "upload")
+        self.scan_btn.clicked.connect(win.start_upload_scan)
+        self.go_btn.clicked.connect(win.start_upload)
+        self.go_btn.setEnabled(False)
+        self.status = label("", "muted")
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["#", "DATE", "TITLE", "SIZE", "STATUS", "NOTE"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setShowGrid(False)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(2, QHeaderView.Stretch)
+        hh.setSectionResizeMode(5, QHeaderView.Stretch)
+        for c, w in ((0, 50), (1, 100), (3, 90), (4, 110)):
+            hh.setSectionResizeMode(c, QHeaderView.Fixed)
+            self.table.setColumnWidth(c, w)
+        self.empty = label("Choose a folder and press \u201cScan folder\u201d to see what would be uploaded.", "muted")
+        self.empty.setAlignment(Qt.AlignCenter)
+
+        inner = QWidget()
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(30, 26, 30, 22)
+        lay.setSpacing(14)
+        lay.addLayout(self.header("Upload", "Upload a folder of videos 15 at a time, up to the daily cap"))
+        lay.addWidget(warn)
+        lay.addLayout(cards)
+        lay.addWidget(card(box))
+        lay.addLayout(hbox(self.scan_btn, self.go_btn, self.status, None, spacing=10))
+        lay.addWidget(self.table)
+        lay.addWidget(self.empty)
+        self.table.setMinimumHeight(260)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.scrolling(inner))
+        self.load_from(gs)
+
+    def load_from(self, gs) -> None:
+        self._building = True
+        self.folder.setText(str(gs["upload_folder"]))
+        self.privacy.setCurrentIndex(max(0, self.privacy.findData(gs["upload_privacy"])))
+        self.kids.setCurrentIndex(max(0, self.kids.findData(gs["upload_kids"])))
+        self.batch.setValue(int(gs["upload_batch"]))
+        self.daily.setValue(int(gs["upload_daily"]))
+        self.pause.setValue(int(gs["upload_pause"]))
+        self.fixdates.setChecked(bool(gs["upload_fix_dates"]))
+        self._building = False
+
+    def _browse(self) -> None:
+        start = self.folder.text().strip() or str(Path.home())
+        picked = QFileDialog.getExistingDirectory(self, "Folder with the videos to upload", start)
+        if picked:
+            self.folder.setText(picked)
+            self._store()
+
+    def _store(self, *_a) -> None:
+        if self._building:
+            return
+        gs = self.win.gs
+        gs.update(upload_folder=self.folder.text().strip(), upload_privacy=self.privacy.currentData(),
+                  upload_kids=self.kids.currentData(), upload_batch=self.batch.value(), upload_daily=self.daily.value(),
+                  upload_pause=self.pause.value(), upload_fix_dates=self.fixdates.isChecked())
+        gs.save()
+        if self.win.snap:
+            self.refresh(self.win.snap)
+
+    def refresh(self, s: Snapshot) -> None:
+        gs = self.win.gs
+        cap = int(gs["upload_daily"])
+        self.c_wait.set_value(s.up_waiting, "ready to upload")
+        self.c_today.set_value(s.up_today, f"of {cap} today")
+        self.c_total.set_value(s.up_total, "moved to 'uploaded'")
+        self.c_fail.set_value(s.up_failed, "retry from the dialog")
+        plan = s.up_plan
+        stale = bool(plan) and (str(plan.get("folder", "")) != str(Path(self.folder.text().strip() or ".").expanduser().resolve())
+                                or plan.get("privacy") != gs["upload_privacy"] or plan.get("made_for_kids") != gs["upload_kids"])
+        self.go_btn.setEnabled(bool(plan) and not stale and (s.up_waiting + s.up_failed) > 0 and s.client_ok)
+        if not plan:
+            self.status.setText("")
+        elif stale:
+            self.status.setText("The folder or settings changed since the last scan \u2014 scan again.")
+        elif s.up_blocked:
+            self.status.setText("YouTube said the channel reached its daily limit. Try again after "
+                                + s.up_blocked.astimezone().strftime("%H:%M on %Y-%m-%d") + ".")
+        elif not s.client_ok:
+            self.status.setText("Add your Google credentials on the Setup page first.")
+        else:
+            self.status.setText(f"Plan {s.up_plan_id} \u00b7 scanned {fmt_ago(parse_iso(plan.get('created_at', '')))}")
+        rows = s.up_rows
+        self.table.setVisible(bool(rows))
+        self.empty.setVisible(not rows)
+        self.table.setRowCount(len(rows))
+        colors = {"Waiting": "text", "Uploaded": "green", "Failed": "red", "Changed": "amber", "Missing": "faint"}
+        for r, row in enumerate(rows):
+            vals = [str(r + 1), row["date"] or "\u2014", row["title"], f"{row['size'] / 1e6:,.0f} MB", row["status"], row["note"]]
+            for c, v in enumerate(vals):
+                it = QTableWidgetItem(v)
+                if c == 4:
+                    it.setForeground(QBrush(T(colors.get(row["status"], "text"))))
+                elif row["status"] in ("Uploaded", "Missing"):
+                    it.setForeground(QBrush(T("faint")))
+                self.table.setItem(r, c, it)
+
+    def retheme(self) -> None:
+        for b_ in self.findChildren(QPushButton):
+            retheme_button(b_)
+
+
 # =================================================================================================== main window
 # --------------------------------------------------------------------------------------------------- toolkit
 import photo_toolkit as tk                                              # noqa: E402  (remove_duplicates10.py)
@@ -3661,7 +4115,9 @@ class UpdateWidget(QFrame):
         self.progressed.connect(lambda v: self.bar.setValue(int(v * 1000)))
 
     def current(self) -> str:
-        return updater.installed_version(HERE, GUI_VERSION)
+        # Releases are tagged with the engine version (v1.31), so that is what gets compared. (It used to compare the
+        # GUI version, 2.0.0, against v1.x tags, which made every release look older than the installed program.)
+        return updater.installed_version(HERE, str(engine.__version__))
 
     # ---- check
     def check(self, manual: bool = False) -> None:
@@ -3696,7 +4152,7 @@ class UpdateWidget(QFrame):
         if res.state == "available":
             self.status.set(f"Update available \u00b7 v{res.latest.version}", "accent2")
             self.status.show()
-            self.update_btn.setText(f"Update to v{res.latest.version}" if not FROZEN else "Open release page")
+            self.update_btn.setText(f"Update to v{res.latest.version}")
             self.update_btn.show()
         else:
             self.status.set("Up to date" if res.state == "up_to_date" else "No release published yet", "green")
@@ -3707,15 +4163,12 @@ class UpdateWidget(QFrame):
         res = self.result
         if self.busy or not res or res.state != "available":
             return
-        if FROZEN:                                                     # a packaged .exe can't replace itself
-            open_url(res.latest.page)
-            return
         if self.win.job and self.win.job.isRunning():
             self.win.toast("warn", "A command is running", "Wait for it to finish, then update.")
             return
         notes = (res.latest.notes or "").strip()
         msg = (f"Update from v{res.current} to v{res.latest.version}?\n\nYour settings, data and sign-in files are kept. "
-               f"Replaced files are backed up first.")
+               + ("The program is replaced by the new version and restarts." if FROZEN else "Replaced files are backed up first."))
         if notes:
             msg += "\n\nWhat's new:\n" + notes[:700] + ("\u2026" if len(notes) > 700 else "")
         if QMessageBox.question(self.win, "Update", msg) != QMessageBox.Yes:
@@ -3730,7 +4183,8 @@ class UpdateWidget(QFrame):
 
         def work() -> None:
             try:
-                out = updater.apply_update(HERE, rel, self.ua, progress=self.progressed.emit)
+                out = updater.apply_update(HERE, rel, self.ua, progress=self.progressed.emit, frozen=FROZEN,
+                                           exe_path=Path(sys.executable) if FROZEN else None)
                 self.installed.emit(out, "")
             except Exception as e:
                 self.installed.emit(None, str(e) if isinstance(e, updater.UpdateError) else "Update failed. Nothing was changed.")
@@ -3743,7 +4197,7 @@ class UpdateWidget(QFrame):
         if out is None:
             self.update_btn.setEnabled(True)
             self.update_btn.setText(f"Update to v{self.result.latest.version}")
-            self.win.toast("error", "Update failed", err)
+            self.win.toast("error", "Update failed", err, "Open release page", lambda: open_url(self.result.latest.page))
             return
         self.status.set(f"Updated to v{out['version']}", "green")
         self.update_btn.setEnabled(True)
@@ -3759,7 +4213,8 @@ class UpdateWidget(QFrame):
 
 class MainWindow(QMainWindow):
     PAGES = [("dashboard", "Dashboard", "dashboard"), ("playlist", "Playlist", "playlist"), ("review", "Review", "review"),
-             ("console", "Console", "console"), ("reports", "Reports", "report"), ("toolkit", "Toolkit", "folder"),
+             ("console", "Console", "console"), ("reports", "Reports", "report"), ("upload", "Upload", "upload"),
+             ("toolkit", "Toolkit", "folder"),
              ("setup", "Setup", "setup"),
              ("settings", "Settings", "settings")]
 
@@ -3819,7 +4274,7 @@ class MainWindow(QMainWindow):
         sl.addWidget(self.updater)
 
         for cls, key in ((DashboardPage, "dashboard"), (PlaylistPage, "playlist"), (ReviewPage, "review"),
-                         (ConsolePage, "console"), (ReportsPage, "reports"), (ToolkitPage, "toolkit"), (SetupPage, "setup"), (SettingsPage, "settings")):
+                         (ConsolePage, "console"), (ReportsPage, "reports"), (UploadPage, "upload"), (ToolkitPage, "toolkit"), (SetupPage, "setup"), (SettingsPage, "settings")):
             pg = cls(self)
             self.pages[key] = pg
             self.stack.addWidget(pg)
@@ -3918,6 +4373,7 @@ class MainWindow(QMainWindow):
         self.nav["review"].set_badge(s.n_review, "red")
         self.nav["playlist"].set_badge(s.waiting, "amber")
         self.nav["setup"].set_badge(0 if s.client_ok else 1, "red")
+        self.nav["upload"].set_badge(s.up_waiting, "amber")
         if self.tour is not None:
             self.tour.sync(s)
 
@@ -3979,7 +4435,8 @@ class MainWindow(QMainWindow):
             return True
         return False
 
-    def start_job(self, kind: str, text: str, argv: list, determinate: bool = False, limit: int = 0) -> None:
+    def start_job(self, kind: str, text: str, argv: list, determinate: bool = False, limit: int = 0,
+                  show_console: bool = True) -> None:
         if self.busy():
             return
         self.run_ctx = dict(kind=kind, total=0, done=0, limit=limit, failed=0, added=0, moved=0, t0=dt.datetime.now(dt.timezone.utc),
@@ -3991,7 +4448,8 @@ class MainWindow(QMainWindow):
         self.job.line.connect(self.on_line)
         self.job.finished_code.connect(self.on_done)
         self.job.start()
-        self.goto("console")
+        if show_console:
+            self.goto("console")
 
     def start_doctor(self) -> None:
         self.start_job("doctor", "Health check", ["doctor"] + self._common())
@@ -4036,6 +4494,43 @@ class MainWindow(QMainWindow):
             argv += ["--use-playlist", self.gs["use_playlist"]]
         self.start_job("apply", "Apply \u00b7 " + (f"{o['limit']} operations" if o["limit"] else "full plan"), argv, True, o["limit"])
 
+    def start_upload_scan(self) -> None:
+        g = self.gs
+        folder = str(g["upload_folder"]).strip()
+        if not folder or not Path(folder).expanduser().is_dir():
+            self.toast("warn", "Choose the folder with your videos", "Use Browse on the Upload page.")
+            return
+        argv = ["upload-scan", "--folder", folder, "--privacy", g["upload_privacy"], "--made-for-kids", g["upload_kids"],
+                "--batch-size", str(g["upload_batch"]), "--daily-limit", str(g["upload_daily"])] + self._common()
+        if not g["upload_fix_dates"]:
+            argv.append("--no-title-fix")
+        self.start_job("upload-scan", "Upload \u00b7 scan folder", argv, show_console=False)
+
+    def start_upload(self) -> None:
+        s = self.snap
+        if self.busy():
+            return
+        if not s.client_ok:
+            self.toast("warn", "Add your Google credentials first", "Drop client_secret.json on this window.", "Open Setup", lambda: self.goto("setup"))
+            return
+        if not s.up_plan_id or (s.up_waiting + s.up_failed) == 0:
+            self.toast("info", "Nothing to upload", "Scan a folder first; the list comes from that dry run.")
+            return
+        first = not any(r.get("uploaded", 0) for r in s.up_runs)
+        dlg = UploadDialog(s, self, first)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        o, g = dlg.options(), self.gs
+        argv = ["upload", "--approve", s.up_plan_id, "--batch-size", str(g["upload_batch"]), "--daily-limit", str(g["upload_daily"]),
+                "--batch-pause", str(g["upload_pause"])] + self._common() + self._browser()
+        if o["limit"]:
+            argv += ["--limit", str(o["limit"])]
+        if o["retry"]:
+            argv.append("--retry-failed")
+        if o["same_titles"]:
+            argv.append("--allow-existing-titles")
+        self.start_job("upload", "Upload \u00b7 " + ("1 test video" if o["limit"] else "full plan"), argv, True, o["limit"])
+
     def stop_job(self) -> None:
         if self.job and self.job.isRunning():
             self.run_ctx["stopping"] = True
@@ -4048,6 +4543,9 @@ class MainWindow(QMainWindow):
     _RE_STEP = re.compile(r"^\[(\d+)\]\s+(added|moved|removed)")
     _RE_PLAN = re.compile(r"to add:\s*(\d+)\s+to move:\s*(\d+)(?:\s+duplicates to remove:\s*(\d+))?")
     _RE_URL = re.compile(r"(https://accounts\.google\.com/\S+)")
+    _RE_UPLOADED = re.compile(r"^\[(\d+)\]\s+uploaded\s")
+    _RE_UP_PLAN = re.compile(r"to upload:\s*(\d+)\s+batch size:\s*\d+\s+daily cap:\s*(\d+)\s+already used today:\s*(\d+)")
+    _RE_BATCH = re.compile(r"^---\s+Batch\s+(\d+):")
 
     def on_line(self, line: str) -> None:
         con, ctx = self.pages["console"], self.run_ctx
@@ -4063,6 +4561,21 @@ class MainWindow(QMainWindow):
             total = sum(int(x or 0) for x in m.groups())
             ctx["total"] = min(total, ctx["limit"]) if ctx["limit"] else total
             con.set_progress(0, ctx["total"])
+        m = self._RE_UP_PLAN.search(line)
+        if m:
+            n, cap, used = (int(x) for x in m.groups())
+            ctx["used0"] = used
+            ctx["total"] = min(n, max(0, cap - used), ctx["limit"] or n)
+            con.set_progress(0, ctx["total"])
+            con.set_counts(units=used)
+        if self._RE_UPLOADED.match(line):
+            ctx["done"] += 1
+            ctx["added"] += 1
+            con.set_counts(added=ctx["added"], units=ctx.get("used0", 0) + ctx["done"] + ctx["failed"])
+            con.set_progress(ctx["done"], ctx["total"])
+        m = self._RE_BATCH.match(line)
+        if m:
+            con.set_counts(moved=int(m.group(1)))
         if "FAILED " in line and line.lstrip().startswith("FAILED"):
             ctx["failed"] += 1
             con.set_counts(failed=ctx["failed"])
@@ -4108,6 +4621,35 @@ class MainWindow(QMainWindow):
                     self.toast("error", text, run.get("stop_reason", ""), "See console", lambda: self.goto("console"))
             else:
                 self._failed(code, con)
+        elif kind == "upload-scan":
+            if code == engine.EXIT_OK:
+                con.finish("Done", "green")
+                self.toast("success", "Folder scanned", f"{s.up_waiting} video(s) ready to upload. Nothing was sent to YouTube.",
+                           "Review", lambda: self.goto("upload"))
+            else:
+                self._failed(code, con)
+        elif kind == "upload":
+            run = next((r for r in reversed(s.up_runs) if (parse_iso(r.get("started", "")) or ctx["t0"]) >= ctx["t0"] - dt.timedelta(seconds=3)), None)
+            if run:
+                text, key = STOP_TEXT.get(run.get("stop_reason", ""), ("Finished", "muted"))
+                con.finish(text, key)
+                con.set_counts(added=run.get("uploaded", 0), failed=run.get("failed", 0), moved=run.get("batches", 0), units=s.up_today)
+                n, why = run.get("uploaded", 0), run.get("stop_reason", "")
+                if why == "complete" and not s.up_failed:
+                    self.toast("success", "All videos uploaded", f"{n} uploaded. Originals are in the 'uploaded' folder. "
+                               "Run a Sync to place them in the archive playlist.", "Sync", self.start_sync, ms=12000)
+                    if self.gs["confetti"] and n:
+                        self.confetti.burst()
+                elif why in ("daily_limit", "channel_limit", "quota", "limit"):
+                    self.toast("info" if why == "limit" else "warn", text, f"{n} uploaded, {s.up_waiting} still waiting. "
+                               + ("Run it again to continue." if why == "limit" else "Resume after the daily reset (the same Approve button)."))
+                else:
+                    self.toast("error" if why == "failures" else "warn", text, f"{n} uploaded, {run.get('failed', 0)} failed.", "See console", lambda: self.goto("console"))
+            elif s.up_blocked:
+                con.finish("Blocked until tomorrow", "amber")
+                self.toast("warn", "YouTube's channel limit is still active", "Try again after " + s.up_blocked.astimezone().strftime("%H:%M on %Y-%m-%d") + ".")
+            else:
+                self._failed(code, con)
         elif kind == "verify":
             v = s.ver or {}
             if code == engine.EXIT_OK:
@@ -4144,7 +4686,33 @@ class MainWindow(QMainWindow):
         e.accept()
 
 
+def run_selftest(report_path: str) -> int:
+    """`YT Chrono Archive.exe --selftest <report.txt>`: offline proof that the packaged build is complete (all libraries,
+    API description files, certificates, Qt plugins). The windowed .exe has no console, so the result goes to a file."""
+    lines = [f"{APP_NAME} self-test  (frozen={FROZEN}, python {sys.version.split()[0]})"]
+    failed = 0
+    for name, ok, detail in engine.self_check():
+        failed += 0 if ok else 1
+        lines.append(f"[{'ok' if ok else 'FAIL'}] {name}: {detail}")
+    try:                                                    # Qt itself: create the app offscreen, load fonts and icon
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        load_fonts()
+        if app_icon().isNull():
+            raise RuntimeError("application icon not found in assets")
+        lines.append("[ok] Qt, fonts and icon")
+    except BaseException as exc:
+        failed += 1
+        lines.append(f"[FAIL] Qt, fonts and icon: {type(exc).__name__}: {exc}")
+    lines.append("RESULT: " + ("ALL OK" if not failed else f"{failed} CHECK(S) FAILED"))
+    Path(report_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    return 1 if failed else 0
+
+
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--selftest":
+        return run_selftest(sys.argv[2] if len(sys.argv) > 2 else str(HERE / "selftest-report.txt"))
     _hide_own_console()
     if os.name == "nt":
         try:
@@ -4152,6 +4720,8 @@ def main() -> int:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("yt-chrono-archive.gui")
         except Exception:
             pass
+    if FROZEN:
+        updater.cleanup_old_exe()                           # the previous .exe, renamed during the last self-update
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")

@@ -26,3 +26,9 @@ Google shows an "app isn't verified" warning for your own private project: click
 - **Quota exceeded.** The daily limit is 10,000 units (about 200 writes) and resets at midnight Pacific Time. Run
   `apply` again later; it continues where it stopped.
 - **A leaked credential.** Revoke the app at <https://myaccount.google.com/permissions> and create a new client secret.
+
+## Standalone .exe (no Python needed to run it)
+
+Double-click `build\build_exe.bat` (Python 3.10+ is needed on the building PC only). It creates
+`build\output\YT Chrono Archive.exe`, which contains Python and every library, and tests itself with Python hidden
+before it finishes. Run `build\verify_exe.bat` any time to re-test an exe. Details: `build\README.md`.

@@ -13,6 +13,9 @@
   out of the playlist.
 - **Setting a position requires the playlist's Ordering to be Manual.** The API can't read or change that setting.
   If it isn't Manual when a position is needed, `apply` stops at once and changes nothing.
+- **Uploads (`videos.insert`) have their own bucket** since June 2026: 100 calls per Cloud project per day (1 unit
+  each), separate from the 10,000 units below. The *channel* also has its own daily upload limit that YouTube does not
+  publish; it is higher once the phone number is verified. See [Uploading videos](usage.md#uploading-videos).
 - **Daily quota is 10,000 units, about 200 writes a day** (resets at midnight Pacific Time). 20 new videos ≈ 1,000 units;
   700 missing videos ≈ 35,000 units ≈ 4 days. The dry run prints the estimate for your situation.
 - **The exact meaning of `position` on a downward move isn't documented in detail**, so the tool never assumes. After
@@ -31,8 +34,8 @@ locally and checked (right final order, nothing lost or duplicated) before the f
 
 - `doctor`, `auth`, `scan`, `sync`, `verify` use YouTube's **read-only** permission.
 - Write calls that exist: create the playlist (**only when none exists**), insert an item, update an item's position,
-  and, with `--remove-duplicates` only, delete an extra copy. There is no `playlists.update`, `playlists.delete`
-  or `videos.update`.
+  upload a video (`videos.insert`, only through `upload --approve`), and, with `--remove-duplicates` only, delete an
+  extra copy. There is no `playlists.update`, `playlists.delete`, `videos.update` or `videos.delete`.
 - The existing playlist is found via `state.json`, then by title plus a marker in its description. A same-named
   playlist it can't be sure about is never adopted or modified (use `--use-playlist`).
 - The approval code is a fingerprint of this channel, this playlist title and exactly this target order. Videos
@@ -47,7 +50,7 @@ locally and checked (right final order, nothing lost or duplicated) before the f
 All offline, using a fake YouTube API: no network, no credentials.
 
 ```bash
-python -m pytest tests          # 74 tests
+python -m pytest tests          # 108 tests
 ```
 
 | File | Covers |
@@ -56,6 +59,7 @@ python -m pytest tests          # 74 tests
 | `test_integration.py` | scan → apply → verify → report, quota, retries, CLI |
 | `test_reorder.py` | the reorder engine, including 400 random playlists |
 | `test_sync_integration.py` | older-dated inserts, in-place moves, resume, quota, duplicates, approval codes, backups |
+| `test_upload.py` | folder scan, titles, approval, batches of 15, the daily cap, the channel limit, failures, moving files |
 
 **What the tests can't prove:** they run against a model of the API built from Google's documentation. The runtime
 checks above are what protect you from any difference in the real service, which is why the first real run should be
