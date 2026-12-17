@@ -63,7 +63,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Optional
 
-__version__ = "1.2.0"
+__version__ = "1.31"
 APP = "yt-chrono-archive"
 
 DEFAULT_TITLE = "Chronological Archive"
@@ -107,6 +107,8 @@ UPLOAD_SUBFOLDER = "uploaded"                   # finished files are moved here,
 UPLOAD_FAILURE_STREAK = 3                       # stop after this many failed files in a row
 UPLOAD_TITLE_MAX = 100                          # YouTube's title length limit
 UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024            # resumable upload chunk (must be a multiple of 256 KB)
+UPLOAD_LANDED_WAITS = (5.0, 15.0, 30.0)         # seconds to wait before each further look at YouTube after an unclear failure
+UPLOAD_PLACEHOLDER_TITLES = {"private video", "deleted video"}
 UPLOAD_CATEGORY = "22"                          # "People & Blogs" (a category id is required by the API)
 VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".mts",
                     ".m2ts", ".3gp")
@@ -345,6 +347,7 @@ class UploadRef:
     video_id: str
     title: str = ""
     published_at: str = ""
+    added_at: str = ""              # snippet.publishedAt: when it entered the uploads playlist = when it was uploaded
 
 
 @dataclasses.dataclass
@@ -723,55 +726,74 @@ class YouTubeGateway:
 
     # ---- upload ------------------------------------------------------------------------------
     def upload_video(self, path, *, title: str, privacy: str = "private", made_for_kids: Optional[bool] = None,
-                     description: str = "", progress=None) -> str:
+                     description: str = "", progress=None, landed=None) -> str:
         """Upload one video file (resumable, in chunks) and return its video ID. Needs a write connection.
         made_for_kids=None leaves the setting out so the channel's own default applies (it is a legal declaration
         that this tool does not make for you). Rate/transient problems are retried from where the upload stopped;
-        the channel's daily upload limit raises UploadLimitReached; daily API quota raises QuotaExceeded."""
+        the channel's daily upload limit raises UploadLimitReached; daily API quota raises QuotaExceeded.
+        landed: optional callable returning the video id when the video is already on the channel. It is asked before
+        the LAST chunk is re-sent after a timeout / server error, because YouTube may have stored the video even though
+        its answer was lost, and sending it again would create a duplicate."""
         self._need_writes()
         try:
             from googleapiclient.http import MediaFileUpload
-        except ImportError:
-            raise SetupError("Required Python packages are missing. Run:  pip install -r requirements.txt") from None
+        except ImportError as exc:
+            raise _missing_packages(exc) from None
         status = {"privacyStatus": privacy}
         if made_for_kids is not None:
             status["selfDeclaredMadeForKids"] = bool(made_for_kids)
         body = {"snippet": {"title": title, "description": description, "categoryId": UPLOAD_CATEGORY},
                 "status": status}
+        total = os.path.getsize(str(path))
         media = MediaFileUpload(str(path), chunksize=UPLOAD_CHUNK_BYTES, resumable=True)
         request = self.service.videos().insert(part="snippet,status", body=body, media_body=media)
         self.calls["videos.insert"] += 1
         attempt, response = 0, None
-        while response is None:
-            self.sleep(0)                                   # lets the app's Stop button act between chunks
-            try:
-                st, response = request.next_chunk()
-                if st is not None and progress:
-                    progress(st.progress())
-                attempt = 0
-            except Exception as exc:
-                info = describe_failure(exc)
-                if info is None:
-                    raise
-                kind, code, reason, message = info
-                LOG.debug("upload chunk failed: kind=%s http=%s reason=%s %s", kind, code, reason, message)
-                if reason == "uploadLimitExceeded":
-                    raise UploadLimitReached(message or reason) from None
-                if kind == QUOTA:
-                    raise QuotaExceeded(message or "quotaExceeded") from None
-                if kind == AUTH:
-                    raise AuthError(message or reason or "not authorised") from None
-                if kind == SETUP:
-                    raise SetupError("The YouTube Data API is not enabled for your Google Cloud project yet. Open "
-                                     "https://console.cloud.google.com/apis/library/youtube.googleapis.com , choose "
-                                     "your project and click ENABLE (wait a minute, then try again).") from None
-                if kind in (RATE, TRANSIENT):
-                    attempt += 1
-                    if attempt >= self.max_attempts:
-                        raise ApiCallError(kind, code, reason, f"gave up after {attempt} attempts: {message}") from None
-                    self._backoff(attempt, kind)
-                    continue
-                raise ApiCallError(kind, code, reason, message) from None
+        try:
+            while response is None:
+                self.sleep(0)                                   # lets the app's Stop button act between chunks
+                try:
+                    st, response = request.next_chunk()
+                    if st is not None and progress:
+                        progress(st.progress())
+                    attempt = 0
+                except Exception as exc:
+                    info = describe_failure(exc)
+                    if info is None:
+                        raise
+                    kind, code, reason, message = info
+                    LOG.debug("upload chunk failed: kind=%s http=%s reason=%s %s", kind, code, reason, message)
+                    if reason == "uploadLimitExceeded":
+                        raise UploadLimitReached(message or reason) from None
+                    if kind == QUOTA:
+                        raise QuotaExceeded(message or "quotaExceeded") from None
+                    if kind == AUTH:
+                        raise AuthError(message or reason or "not authorised") from None
+                    if kind == SETUP:
+                        raise SetupError("The YouTube Data API is not enabled for your Google Cloud project yet. Open "
+                                         "https://console.cloud.google.com/apis/library/youtube.googleapis.com , choose "
+                                         "your project and click ENABLE (wait a minute, then try again).") from None
+                    if kind in (RATE, TRANSIENT):
+                        if landed is not None and getattr(request, "resumable_progress", 0) + UPLOAD_CHUNK_BYTES >= total:
+                            LOG.info("  the last part did not get a clear answer; looking on the channel before re-sending...")
+                            found = landed()
+                            if found:
+                                return found
+                        attempt += 1
+                        if attempt >= self.max_attempts:
+                            raise ApiCallError(kind, code, reason, f"gave up after {attempt} attempts: {message}") from None
+                        self._backoff(attempt, kind)
+                        continue
+                    raise ApiCallError(kind, code, reason, message) from None
+        finally:
+            # MediaFileUpload only closes its file when garbage-collected; on Windows an open file cannot be moved
+            # into 'uploaded', so release it right now.
+            fd = getattr(media, "_fd", None)
+            if fd is not None:
+                try:
+                    fd.close()
+                except OSError:
+                    pass
         video_id = (response or {}).get("id", "")
         if not video_id:
             raise ApiCallError(OTHER, 0, "noVideoId", "YouTube accepted the upload but returned no video id")
@@ -803,7 +825,8 @@ class YouTubeGateway:
                 LOG.warning("Skipping an uploads entry without a video id.")
                 continue
             refs.append(UploadRef(pi.video_id, (it.get("snippet") or {}).get("title", ""),
-                                  (it.get("contentDetails") or {}).get("videoPublishedAt", "")))
+                                  (it.get("contentDetails") or {}).get("videoPublishedAt", ""),
+                                  (it.get("snippet") or {}).get("publishedAt", "")))
         LOG.debug("uploads playlist: %d entries read, YouTube reports totalResults=%s", len(refs), total)
         return refs
 
@@ -971,6 +994,84 @@ def save_token(path: Path, creds) -> None:
         pass
 
 
+def _missing_packages(exc: BaseException) -> "SetupError":
+    """The error shown when a Google library cannot be imported. Inside the packaged .exe nothing can be pip-installed,
+    so the message names the module that is really missing (the exe was built incompletely) instead of suggesting pip."""
+    name = getattr(exc, "name", None) or str(exc)
+    if getattr(sys, "frozen", False):
+        return SetupError(f"This copy of the program was built without a required component ({name}). "
+                          f"Rebuild it with build\\build_exe.bat and run build\\verify_exe.bat, or download a fresh release.")
+    return SetupError(f"Required Python packages are missing ({name}). Run:  pip install -r requirements.txt")
+
+
+def self_check() -> list:
+    """Offline check that every library the sign-in and the YouTube API need is really present and working.
+    Returns [(name, ok, detail)]. Used by `YT Chrono Archive.exe --selftest` to prove a packaged build is complete;
+    no network, no sign-in, nothing is read or written."""
+    results = []
+
+    def check(name, fn):
+        try:
+            results.append((name, True, str(fn() or "ok")))
+        except BaseException as exc:                      # a broken bundle can fail in many ways; report, never crash
+            results.append((name, False, f"{type(exc).__name__}: {exc}"))
+
+    def imports():
+        import importlib as _il
+        mods = ("google.auth.exceptions", "google.auth.transport.requests", "google.oauth2.credentials",
+                "google_auth_oauthlib.flow", "google_auth_httplib2", "httplib2", "googleapiclient.discovery",
+                "googleapiclient.http", "googleapiclient.errors", "requests", "requests_oauthlib", "oauthlib.oauth2",
+                "wsgiref.simple_server", "webbrowser")
+        for m in mods:
+            _il.import_module(m)
+        return f"{len(mods)} modules"
+
+    def api_client():
+        from google.oauth2.credentials import Credentials
+        svc = build_service(Credentials(token="selftest"))
+        for res in ("channels", "playlists", "playlistItems", "videos"):
+            getattr(svc, res)()
+        return "YouTube v3 client built from the bundled API description"
+
+    def certs():
+        import certifi
+        import httplib2
+        for label, path in (("certifi", certifi.where()), ("httplib2", httplib2.CA_CERTS)):
+            if not Path(path).is_file():
+                raise FileNotFoundError(f"{label} certificate bundle missing: {path}")
+        return "certificate bundles present"
+
+    def metadata():
+        return ", ".join(f"{p} {importlib.metadata.version(p)}" for p in
+                         ("google-api-python-client", "google-auth", "google-auth-oauthlib", "google-auth-httplib2"))
+
+    def timezones():
+        from zoneinfo import ZoneInfo
+        ZoneInfo("America/Los_Angeles")
+        return "timezone data present"
+
+    def oauth_flow():
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        cfg = {"installed": {"client_id": "x.apps.googleusercontent.com", "client_secret": "x",
+                             "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                             "token_uri": "https://oauth2.googleapis.com/token", "redirect_uris": ["http://localhost"]}}
+        flow = InstalledAppFlow.from_client_config(cfg, [SCOPE_READ])
+        flow.redirect_uri = "http://localhost:1/"
+        url, _ = flow.authorization_url()
+        if "accounts.google.com" not in url:
+            raise RuntimeError("sign-in URL could not be built")
+        return "sign-in URL builds"
+
+    check("sign-in and API libraries import", imports)
+    check("YouTube API client", api_client)
+    check("sign-in flow", oauth_flow)
+    check("HTTPS certificates", certs)
+    check("package metadata", metadata)
+    check("timezone data", timezones)
+    return results
+
+
+
 def load_credentials(st: Settings, write: bool, *, open_browser: bool = True):
     """Return valid credentials, refreshing or signing in through the browser when needed."""
     try:
@@ -978,8 +1079,8 @@ def load_credentials(st: Settings, write: bool, *, open_browser: bool = True):
         from google.auth.transport.requests import Request
         from google.oauth2.credentials import Credentials
         from google_auth_oauthlib.flow import InstalledAppFlow
-    except ImportError:
-        raise SetupError("Required Python packages are missing. Run:  pip install -r requirements.txt") from None
+    except ImportError as exc:
+        raise _missing_packages(exc) from None
     scope = SCOPE_WRITE if write else SCOPE_READ
     token_file = st.token_write if write else st.token_read
     if not st.client_secret.exists():
@@ -1025,9 +1126,17 @@ def build_service(creds):
         import google_auth_httplib2
         import httplib2
         from googleapiclient.discovery import build
-    except ImportError:
-        raise SetupError("Required Python packages are missing. Run:  pip install -r requirements.txt") from None
-    http = google_auth_httplib2.AuthorizedHttp(creds, http=httplib2.Http(timeout=60))
+    except ImportError as exc:
+        raise _missing_packages(exc) from None
+    raw = httplib2.Http(timeout=60)
+    # YouTube answers every non-final chunk of a resumable upload with "308 Resume Incomplete" (= "got it, send the
+    # next chunk"). httplib2 treats 308 as a redirect by default, which breaks every upload bigger than one chunk
+    # (google-api-python-client's own build_http() removes 308 for the same reason; a hand-made Http must do it too).
+    try:
+        raw.redirect_codes = set(raw.redirect_codes) - {308}
+    except AttributeError:
+        pass
+    http = google_auth_httplib2.AuthorizedHttp(creds, http=raw)
     return build("youtube", "v3", http=http, cache_discovery=False)
 
 
@@ -2095,6 +2204,7 @@ def load_upload_state(path: Path) -> dict:
     state.setdefault("count", {"day": "", "attempts": 0})   # upload attempts today (Pacific day = YouTube's quota clock)
     state.setdefault("uploaded", {})                        # file signature -> {video_id, title, at, moved_to}
     state.setdefault("failed", {})                          # file signature -> why it could not be uploaded
+    state.setdefault("inflight", {})                        # file signature -> upload that was started and has no recorded result
     state.setdefault("blocked_until", "")                   # set when YouTube says the channel hit ITS daily limit
     state.setdefault("runs", [])
     return state
@@ -2224,11 +2334,66 @@ class UploadOutcome:
     exit_code: int = EXIT_OK
     message: str = ""
     unmoved: int = 0
+    held: int = 0                   # files not sent because a video with the same title is already on the channel
+    recovered: int = 0              # uploads that had reached YouTube although the response was lost
+
+
+def channel_titles(gw) -> list:
+    """Every video on the channel (title + when it was uploaded). Read-only; about 1 quota unit per 50 videos."""
+    refs = gw.list_upload_refs(gw.get_my_channel().uploads_playlist_id)
+    odd = [r.video_id for r in refs if not r.title or r.title.strip().lower() in UPLOAD_PLACEHOLDER_TITLES]
+    if odd:
+        details = gw.get_video_details(odd)
+        for r in refs:
+            d = details.get(r.video_id)
+            if d is not None and d.title:
+                r.title = d.title
+    return refs
+
+
+def _parse_when(text: str) -> Optional[dt.datetime]:
+    try:
+        when = dt.datetime.fromisoformat((text or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=dt.timezone.utc)
+
+
+def find_landed(refs: list, title: str, since: str, claimed: set) -> Optional["UploadRef"]:
+    """A video on the channel with this title that appeared after `since` and that no finished upload has claimed:
+    proof that an upload whose answer was lost actually reached YouTube."""
+    start, want = _parse_when(since), normalize_title(title)
+    if start is None:
+        return None
+    start -= dt.timedelta(minutes=10)                       # clock differences between this PC and YouTube
+    for r in refs:
+        if r.video_id in claimed or normalize_title(r.title) != want:
+            continue
+        added = _parse_when(r.added_at) or _parse_when(r.published_at)
+        if added is not None and added >= start:
+            return r
+    return None
+
+
+def recover_landed_upload(gw, title: str, since: str, claimed: set) -> Optional[str]:
+    """After an upload call failed in a way that does not prove the file was NOT stored (timeout, server error, lost
+    answer), look at the channel instead of assuming: re-sending a video that is already there makes a duplicate."""
+    for wait in (0.0,) + UPLOAD_LANDED_WAITS:
+        if wait:
+            gw.sleep(wait)
+        try:
+            hit = find_landed(channel_titles(gw), title, since, claimed)
+        except (ApiCallError, QuotaExceeded):
+            return None
+        if hit:
+            return hit.video_id
+    return None
 
 
 def run_upload(gw, st: Settings, *, approve: str, batch_size: int = UPLOAD_BATCH_SIZE,
                daily_limit: int = UPLOAD_DAILY_LIMIT, batch_pause: float = UPLOAD_BATCH_PAUSE, limit: int = 0,
-               retry_failed: bool = False, ignore_block: bool = False) -> UploadOutcome:
+               retry_failed: bool = False, ignore_block: bool = False,
+               allow_existing_titles: bool = False) -> UploadOutcome:
     """Upload the approved files in batches. Resumable: what was uploaded is recorded per file, so re-running never
     uploads a file twice. Stops cleanly at the daily cap, at YouTube's own channel limit, on quota or after repeated
     failures."""
@@ -2249,6 +2414,40 @@ def run_upload(gw, st: Settings, *, approve: str, batch_size: int = UPLOAD_BATCH
         res.message = (f"YouTube told us this channel reached its own daily upload limit. Try again after "
                        f"{blocked.astimezone().strftime('%Y-%m-%d %H:%M %Z')} (or add --ignore-block to try anyway).")
         return res
+
+    # Look at the channel first. (a) An upload that was started earlier and has no recorded result (Stop pressed, crash,
+    # lost answer) may well have reached YouTube: adopt it instead of sending the file again. (b) Remember which titles
+    # are already there, so a file is never sent a second time.
+    refs: list = []
+    claimed = {v.get("video_id") for v in state["uploaded"].values()}
+    if plan["files"]:
+        try:
+            refs = channel_titles(gw)
+        except QuotaExceeded:
+            res.stop_reason, res.exit_code, res.today = "quota", EXIT_INCOMPLETE, uploads_today(state)
+            return res
+        except ApiCallError as exc:
+            res.stop_reason, res.exit_code, res.today = "failures", EXIT_ERROR, uploads_today(state)
+            res.message = ("Nothing was uploaded: could not read your channel to check for videos that are already "
+                           f"there ({redact(str(exc))}). Try again in a few minutes.")
+            return res
+    for sig, rec in list(state["inflight"].items()):
+        state["inflight"].pop(sig)
+        if sig in state["uploaded"]:
+            continue
+        hit = find_landed(refs, rec.get("title", ""), rec.get("started", ""), claimed)
+        if not hit:
+            continue                                         # it never reached YouTube: the file simply stays pending
+        claimed.add(hit.video_id)
+        dest = move_to_uploaded(folder, rec["name"]) if (folder / rec.get("name", "")).is_file() else None
+        state["uploaded"][sig] = {"video_id": hit.video_id, "title": rec.get("title", ""), "at": now_iso(),
+                                  "moved_to": str(dest) if dest else "", "recovered": True}
+        state["failed"].pop(sig, None)
+        res.recovered += 1
+        append_upload_log(st, [now_iso(), rec.get("name", ""), rec.get("title", ""), hit.video_id,
+                               f"https://youtu.be/{hit.video_id}", rec.get("size", 0), privacy, str(dest) if dest else ""])
+        out(f"  found {rec.get('name')} already on YouTube (https://youtu.be/{hit.video_id}): an earlier upload did "
+            "arrive although its answer was lost. It will NOT be sent again.")
 
     # what is still to do, in the approved order
     pending, notes = [], []
@@ -2275,6 +2474,22 @@ def run_upload(gw, st: Settings, *, approve: str, batch_size: int = UPLOAD_BATCH
                          "use --retry-failed to try it again.")
             continue
         pending.append(UploadItem(f["name"], f["title"], int(f["size"]), int(f["mtime_ns"])))
+    if not allow_existing_titles and pending:
+        on_channel: dict = {}
+        for r in refs:
+            if r.video_id not in claimed:
+                on_channel.setdefault(normalize_title(r.title), r)
+        kept = []
+        for item in pending:
+            twin = on_channel.get(normalize_title(item.title))
+            if twin is None:
+                kept.append(item)
+                continue
+            res.held += 1
+            notes.append(f"  NOT sent: {item.name}. A video titled \"{twin.title}\" is already on your channel "
+                         f"(https://youtu.be/{twin.video_id}). If it is the same video, move the file away; if it really "
+                         "is a different one, run again with --allow-existing-titles (Upload dialog: tick the box).")
+        pending = kept
     for n in notes:
         out(n)
     write_json(st.upload_state, state)
@@ -2314,8 +2529,18 @@ def run_upload(gw, st: Settings, *, approve: str, batch_size: int = UPLOAD_BATCH
         for item in batch:
             attempted += 1
             record_upload_attempt(state)
-            write_json(st.upload_state, state)            # counted BEFORE the call: a crash can never undercount
             sig = item.signature
+            started = now_iso()
+            state["inflight"][sig] = {"name": item.name, "title": item.title, "size": item.size, "started": started}
+            write_json(st.upload_state, state)            # counted BEFORE the call: a crash can never undercount
+            video_id, recovered = "", False
+            found_inside: list = []
+
+            def landed_check(_t=item.title, _s=started, _f=found_inside):
+                vid = recover_landed_upload(gw, _t, _s, claimed)
+                if vid:
+                    _f.append(vid)
+                return vid
             try:
                 out(f"      uploading {item.name}  ({item.size / 1e6:,.0f} MB)")
                 last = [-1]
@@ -2326,31 +2551,52 @@ def run_upload(gw, st: Settings, *, approve: str, batch_size: int = UPLOAD_BATCH
                         last[0] = step
                         out(f"      {step:>3}%  {shorten(_n, 50)}")
                 video_id = gw.upload_video(folder / item.name, title=item.title, privacy=privacy,
-                                           made_for_kids=made_for_kids, progress=progress)
+                                           made_for_kids=made_for_kids, progress=progress,
+                                           landed=landed_check)
+                if found_inside:
+                    recovered = True
+                    res.recovered += 1
+                    out(f"  {item.name} had already reached YouTube although the answer was lost; it was not sent twice.")
             except UploadLimitReached:
+                state["inflight"].pop(sig, None)          # YouTube refused it: it is not there
                 state["blocked_until"] = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=24)).isoformat(timespec="seconds")
                 stop = "channel_limit"
                 break
             except QuotaExceeded:
+                state["inflight"].pop(sig, None)
                 stop = "quota"
                 break
             except (ApiCallError, OSError) as exc:
                 reason = redact(str(exc))
-                state["failed"][sig] = reason
-                run["failed"] += 1
-                res.failed += 1
-                streak += 1
-                out(f"  FAILED {item.name}: {reason}")
-                write_json(st.upload_state, state)
-                if streak >= UPLOAD_FAILURE_STREAK:
-                    stop = "failures"
-                    break
-                continue
+                # A clear refusal (HTTP 400/403...) means nothing was stored. Anything else (timeout, server error, lost
+                # answer) might have been stored: check the channel before calling it a failure.
+                unclear = isinstance(exc, OSError) or getattr(exc, "kind", "") in (TRANSIENT, RATE, OTHER)
+                if unclear:
+                    out(f"  unclear failure for {item.name} ({shorten(reason, 60)}); checking YouTube before trusting it...")
+                    video_id = recover_landed_upload(gw, item.title, started, claimed) or ""
+                if video_id:
+                    recovered = True
+                    res.recovered += 1
+                    out(f"  {item.name} did reach YouTube; it will not be sent again.")
+                else:
+                    state["inflight"].pop(sig, None)
+                    state["failed"][sig] = reason
+                    run["failed"] += 1
+                    res.failed += 1
+                    streak += 1
+                    out(f"  FAILED {item.name}: {reason}")
+                    write_json(st.upload_state, state)
+                    if streak >= UPLOAD_FAILURE_STREAK:
+                        stop = "failures"
+                        break
+                    continue
             streak = 0
+            claimed.add(video_id)
+            state["inflight"].pop(sig, None)
             state["failed"].pop(sig, None)
             dest = move_to_uploaded(folder, item.name)
             state["uploaded"][sig] = {"video_id": video_id, "title": item.title, "at": now_iso(),
-                                      "moved_to": str(dest) if dest else ""}
+                                      "moved_to": str(dest) if dest else "", **({"recovered": True} if recovered else {})}
             run["uploaded"] += 1
             res.uploaded += 1
             if not dest:
@@ -2393,6 +2639,12 @@ def _print_upload_summary(res: UploadOutcome, st: Settings) -> None:
     out("=" * 78)
     out(f"Uploaded: {res.uploaded}   Failed: {res.failed}   Batches: {res.batches}   Still waiting: {res.remaining}   "
         f"Today: {res.today}/{res.daily_limit}")
+    if res.recovered:
+        out(f"{res.recovered} upload(s) had reached YouTube although the answer was lost; they were recognised on the "
+            "channel and recorded, not sent again.")
+    if res.held:
+        out(f"{res.held} file(s) were NOT sent because a video with the same title is already on your channel "
+            "(listed above). Nothing was uploaded twice.")
     if res.unmoved:
         out(f"{res.unmoved} uploaded file(s) could not be moved into '{UPLOAD_SUBFOLDER}' (see the log); they are "
             "recorded and will never be uploaded twice.")
@@ -2480,15 +2732,19 @@ def run_doctor(st: Settings) -> int:
     out()
     ok = True
 
-    out(f"Python: {sys.version.split()[0]}" + ("  (3.9+ required)" if sys.version_info < (3, 9) else ""))
-    ok &= sys.version_info >= (3, 9)
+    if getattr(sys, "frozen", False):
+        out(f"Python: {sys.version.split()[0]}  (built into this program; no separate Python needed)")
+    else:
+        out(f"Python: {sys.version.split()[0]}" + ("  (3.9+ required)" if sys.version_info < (3, 9) else ""))
+        ok &= sys.version_info >= (3, 9)
 
     out("Required packages:")
     for pkg in ("google-api-python-client", "google-auth", "google-auth-oauthlib", "google-auth-httplib2"):
         try:
             out(f"  [ok] {pkg} {importlib.metadata.version(pkg)}")
         except importlib.metadata.PackageNotFoundError:
-            out(f"  [MISSING] {pkg}  ->  pip install -r requirements.txt")
+            out(f"  [MISSING] {pkg}  ->  " + ("this build is incomplete; rebuild with build\\build_exe.bat"
+                                              if getattr(sys, "frozen", False) else "pip install -r requirements.txt"))
             ok = False
 
     out("Credentials:")
@@ -2634,6 +2890,9 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--retry-failed", action="store_true", help="retry files that failed in a previous run")
     up.add_argument("--ignore-block", action="store_true",
                     help="try even though YouTube said the channel reached its daily limit less than 24 hours ago")
+    up.add_argument("--allow-existing-titles", action="store_true",
+                    help="also send a file whose title is already on the channel (normally such a file is held back "
+                         "so nothing is uploaded twice)")
     up.add_argument("--no-browser", action="store_true", help="print the sign-in link instead of opening a browser")
 
     v = sub.add_parser("verify", help="read-only: compare the live playlist with plan.json")
@@ -2701,7 +2960,7 @@ def main(argv: Optional[list] = None) -> int:
             gw = connect(st, write=True, no_browser=args.no_browser)
             res = run_upload(gw, st, approve=args.approve, batch_size=args.batch_size, daily_limit=args.daily_limit,
                              batch_pause=args.batch_pause, limit=args.limit, retry_failed=args.retry_failed,
-                             ignore_block=args.ignore_block)
+                             ignore_block=args.ignore_block, allow_existing_titles=args.allow_existing_titles)
             _print_upload_summary(res, st)
             return res.exit_code
 

@@ -338,3 +338,261 @@ def test_cli_scan_then_upload_end_to_end(tmp_path=TMP / "_u25"):
     finally:
         app.connect = real
     assert len(yt.uploaded) == 3 and len(list((folder / "uploaded").iterdir())) == 3
+
+
+# ---- the real Google client over the real resumable-upload protocol (loopback server, no internet) ---------------
+def _resumable_server(total_size):
+    """A tiny local server that behaves like YouTube's resumable endpoint: 308 + Range for every unfinished chunk,
+    200 + the video resource only once every byte has arrived."""
+    import json as _json
+    import re as _re
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen = {"bytes": 0, "puts": 0, "meta": None}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            seen["meta"] = _json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            self.send_response(200)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/session/1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_PUT(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            m = _re.match(r"bytes (\d+)-(\d+)/(\d+)", self.headers.get("Content-Range", ""))
+            seen["puts"] += 1
+            if m:
+                seen["bytes"] = int(m.group(2)) + 1
+                if seen["bytes"] < int(m.group(3)):
+                    self.send_response(308)
+                    self.send_header("Range", f"bytes=0-{int(m.group(2))}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+            ok = seen["bytes"] == total_size
+            body = _json.dumps({"id": "VIDEO123"} if ok else {}).encode()
+            self.send_response(200 if ok else 400)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, seen
+
+
+def test_multi_chunk_upload_works_through_the_apps_own_service_builder(tmp_path, monkeypatch):
+    """Regression: build_service() used a bare httplib2.Http, which treats YouTube's '308 Resume Incomplete' as a
+    redirect, so every video bigger than one chunk failed. Uses the real google-api-python-client, no mocks."""
+    import re
+    import httplib2
+    import google.auth.credentials as gac
+
+    size = 3 * app.UPLOAD_CHUNK_BYTES // 2          # one full chunk + a half chunk = 2 requests
+    server, seen = _resumable_server(size)
+    video = tmp_path / "2026 12 13 big.mp4"
+    video.write_bytes(b"\0" * size)
+
+    class Creds(gac.Credentials):
+        valid = True
+
+        def refresh(self, request):
+            pass
+
+        def apply(self, headers, token=None):
+            pass
+
+        def before_request(self, request, method, url, headers):
+            pass
+
+    real_http = httplib2.Http
+
+    class Local(real_http):                          # only the destination changes; redirect handling is untouched
+        def request(self, uri, *a, **k):
+            return super().request(re.sub(r"^https://[a-z.]*googleapis\.com", f"http://127.0.0.1:{server.server_port}", uri), *a, **k)
+
+    monkeypatch.setattr(httplib2, "Http", Local)
+    gw = app.YouTubeGateway(app.build_service(Creds()), allow_writes=True, sleep=lambda s: None)
+    monkeypatch.setattr(httplib2, "Http", real_http)
+    try:
+        assert gw.upload_video(video, title="2026 12 13 big", privacy="private") == "VIDEO123"
+    finally:
+        server.shutdown()
+    assert seen["bytes"] == size and seen["puts"] == 2
+    assert seen["meta"]["status"] == {"privacyStatus": "private"}
+
+
+def test_build_service_never_treats_308_as_a_redirect(monkeypatch):
+    import google.auth.credentials as gac
+    import googleapiclient.discovery as disc
+    captured = {}
+    monkeypatch.setattr(disc, "build", lambda *a, **k: captured.update(http=k["http"]) or object())
+
+    class Creds(gac.Credentials):
+        def refresh(self, request):
+            pass
+
+    app.build_service(Creds())
+    assert 308 not in captured["http"].http.redirect_codes
+
+
+def test_video_file_is_closed_right_after_upload_so_it_can_be_moved(tmp_path):
+    f = tmp_path / "a.mp4"
+    f.write_bytes(b"x" * 10)
+    handles = []
+
+    class FakeRequest:
+        def next_chunk(self):
+            return None, {"id": "V1"}
+
+    class FakeService:
+        def videos(self):
+            return self
+
+        def insert(self, part, body, media_body):
+            handles.append(media_body._fd)
+            return FakeRequest()
+
+    gw = app.YouTubeGateway(FakeService(), allow_writes=True, sleep=lambda s: None)
+    assert gw.upload_video(f, title="t") == "V1"
+    assert handles[0].closed
+
+
+# ---- "every video exactly once": lost answers, Stop, crashes and videos that are already on the channel ----------
+class LandingInsert:
+    """Like FakeInsert, but the finished video really appears on the (fake) channel. `yt.lose_answer[title]` makes the
+    server store the video and then fail the answer (a timeout), which is how a retry creates a duplicate."""
+
+    def __init__(self, yt, body):
+        self.yt, self.title, self.step = yt, body["snippet"]["title"], 0
+
+    def next_chunk(self):
+        self.step += 1
+        if self.step < 3:
+            return FakeProgress(self.step / 3), None
+        vid = f"vid{len(self.yt.landed) + 1:03d}"
+        self.yt.landed.append(vid)
+        self.yt.titles[vid] = (self.title, "private")
+        self.yt.added[vid] = app.now_iso()
+        self.yt.uploaded.append({"id": vid, "title": self.title})
+        mode = self.yt.after_store.pop(self.title, None)
+        if mode == "timeout":
+            raise TimeoutError("timed out")            # stored, but the answer never arrived
+        if mode == "stop":
+            raise KeyboardInterrupt()                    # the user pressed Stop / the PC crashed right after
+        return None, {"id": vid}
+
+
+class LandingYouTube(FakeUploadYouTube):
+    def __init__(self):
+        super().__init__()
+        self.landed, self.added, self.after_store = [], {}, {}
+
+    def videos(self):
+        yt, base = self, super().videos()
+
+        class Videos:
+            list = staticmethod(base.list)
+
+            @staticmethod
+            def insert(part, body, media_body):
+                return LandingInsert(yt, body)
+        return Videos
+
+    def _pi_list(self, part, playlistId=None, maxResults=50, pageToken=None, videoId=None, id=None):
+        resp = super()._pi_list(part, playlistId, maxResults, pageToken, videoId, id)
+        if playlistId == "UUuploads123":
+            for it in resp["items"]:
+                added = self.added.get(it["contentDetails"]["videoId"])
+                if added:
+                    it["snippet"]["publishedAt"] = added
+        return resp
+
+
+def landing_setup(tmp: Path, n: int):
+    st = fresh_settings(tmp)
+    folder = make_folder(tmp, n)
+    plan = app.run_upload_scan(st, folder)
+    yt = LandingYouTube()
+    sleeps = []
+    return st, folder, plan, yt, app.YouTubeGateway(yt, allow_writes=True, sleep=sleeps.append), sleeps
+
+
+def test_a_lost_answer_never_creates_a_second_copy(tmp_path=TMP / "_u20"):
+    """YouTube stored the video but the answer timed out: the old code called that a failure and (on --retry-failed or a
+    re-run) uploaded the file again. Now the channel is checked and the video is recognised."""
+    st, folder, plan, yt, gw, _ = landing_setup(tmp_path, 2)
+    first = plan["files"][0]["title"]
+    yt.after_store[first] = "timeout"
+    res = app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0)
+    assert res.uploaded == 2 and res.failed == 0 and res.recovered == 1
+    assert len(yt.uploaded) == 2                                         # one copy of each, not three
+    assert sorted(p.name for p in (folder / "uploaded").iterdir()) == sorted(f["name"] for f in plan["files"])
+    again = app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0, retry_failed=True)
+    assert again.uploaded == 0 and len(yt.uploaded) == 2
+
+
+def test_stop_or_crash_right_after_the_video_arrived_does_not_upload_it_again(tmp_path=TMP / "_u21"):
+    st, folder, plan, yt, gw, _ = landing_setup(tmp_path, 3)
+    yt.after_store[plan["files"][0]["title"]] = "stop"
+    with pytest.raises(KeyboardInterrupt):
+        app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0)
+    assert len(yt.uploaded) == 1                                          # arrived, but nothing was recorded yet
+    assert app.load_upload_state(st.upload_state)["inflight"]            # ...except the journal entry
+    res = app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0)
+    assert res.recovered == 1 and res.uploaded == 2
+    assert len(yt.uploaded) == 3 and len({u["title"] for u in yt.uploaded}) == 3
+    assert not app.load_upload_state(st.upload_state)["inflight"]
+
+
+def test_an_attempt_that_never_reached_youtube_is_simply_retried(tmp_path=TMP / "_u22"):
+    st, folder, plan, yt, gw, _ = landing_setup(tmp_path, 1)
+    title = plan["files"][0]["title"]
+    state = app.load_upload_state(st.upload_state)
+    sig = app.file_signature(plan["files"][0]["name"], plan["files"][0]["size"], plan["files"][0]["mtime_ns"])
+    state["inflight"][sig] = {"name": plan["files"][0]["name"], "title": title, "size": 1, "started": app.now_iso()}
+    app.write_json(st.upload_state, state)                               # a Stop that happened BEFORE the video arrived
+    res = app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0)
+    assert res.recovered == 0 and res.uploaded == 1 and len(yt.uploaded) == 1
+
+
+def test_a_title_already_on_the_channel_is_held_back_unless_allowed(tmp_path=TMP / "_u23"):
+    st, folder, plan, yt, gw, _ = landing_setup(tmp_path, 2)
+    held = plan["files"][0]["title"]
+    yt.titles["old1"] = (held, "private")                                 # e.g. a copy from an earlier, unrecorded attempt
+    res = app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0)
+    assert res.uploaded == 1 and res.held == 1 and [u["title"] for u in yt.uploaded] != [held]
+    assert (folder / plan["files"][0]["name"]).exists()                   # the held file is left where it is
+    res = app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0, allow_existing_titles=True)
+    assert res.uploaded == 1 and len(yt.uploaded) == 2
+
+
+def test_two_different_files_with_the_same_title_are_still_both_uploaded(tmp_path=TMP / "_u24"):
+    st = fresh_settings(tmp_path)
+    folder = tmp_path / "videos"
+    folder.mkdir(parents=True)
+    (folder / "2026-01-01 trip.mp4").write_bytes(b"a" * 10)
+    (folder / "2026-01-01 trip.mov").write_bytes(b"b" * 11)               # same title, different clip (the scan warns)
+    plan = app.run_upload_scan(st, folder)
+    yt = LandingYouTube()
+    gw = app.YouTubeGateway(yt, allow_writes=True, sleep=lambda s: None)
+    res = app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0)
+    assert res.uploaded == 2 and res.held == 0 and len(yt.uploaded) == 2
+
+
+def test_if_the_channel_cannot_be_read_nothing_is_uploaded(tmp_path=TMP / "_u25"):
+    st, folder, plan, yt, gw, _ = landing_setup(tmp_path, 2)
+    yt.playlist_list_script["UUuploads123"] = []
+    orig = yt._pi_list
+
+    def broken(*a, **k):
+        raise FakeHttpError(500, "backendError")
+    yt._pi_list = broken
+    res = app.run_upload(gw, st, approve=plan["plan_id"], batch_pause=0)
+    yt._pi_list = orig
+    assert res.uploaded == 0 and yt.uploaded == [] and res.exit_code == app.EXIT_ERROR

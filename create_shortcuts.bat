@@ -1,3 +1,3 @@
 @echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0create_shortcuts.ps1"
-pause
+rem The build files live in the build\ folder. This just starts them.
+call "%~dp0build\create_shortcuts.bat"

@@ -91,15 +91,115 @@ def test_zip_slip_rejected(tmp_path, monkeypatch):
         up.apply_update(_app(tmp_path), up.ReleaseInfo(tag="v3", version="3", zip_url="https://api.github.com/x"))
 
 
-def test_check_states(monkeypatch):
-    class R(io.BytesIO):
-        def __enter__(self): return self
-        def __exit__(self, *a): pass
-    def fake(tag):
-        monkeypatch.setattr(up, "_open", lambda *a, **k: R(json.dumps(
-            {"tag_name": tag, "zipball_url": "https://api.github.com/z", "body": "n"}).encode()))
-    fake("v1.0.0")
+def _atom(*tags) -> bytes:
+    entries = "".join(
+        f'<entry><link rel="alternate" type="text/html" href="https://github.com/{up.REPO}/releases/tag/{t}"/>'
+        f"<title>{t}</title><content type=\"html\">&lt;p&gt;notes {t}&lt;/p&gt;</content></entry>" for t in tags)
+    return f'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">{entries}</feed>'.encode()
+
+
+def _fake_get(monkeypatch, api=None, atom=None):
+    """api: JSON-able list (or an UpdateError to raise); atom: bytes for the public feeds."""
+    def get(url, ua, timeout, accept="x"):
+        if url == up.API_RELEASES:
+            if isinstance(api, Exception):
+                raise api
+            return json.dumps(api).encode()
+        if atom is None:
+            raise up.UpdateError("Couldn't reach GitHub.")
+        return atom
+    monkeypatch.setattr(up, "_get", get)
+
+
+def test_check_states_api(monkeypatch):
+    rel = lambda tag, **k: {"tag_name": tag, "body": "n", **k}
+    _fake_get(monkeypatch, api=[rel("v1.0.0")])
     assert up.check_for_update("2.0.0").state == "up_to_date"
-    fake("v2.1.0")
-    r = up.check_for_update("2.0.0")
-    assert r.state == "available" and r.latest.version == "2.1.0"
+    _fake_get(monkeypatch, api=[rel("v1.3"), rel("v1.31"), rel("v1.4-beta", prerelease=True), rel("v9", draft=True)])
+    r = up.check_for_update("1.3")
+    assert r.state == "available" and r.latest.version == "1.31"       # highest final release wins
+    assert up.check_for_update("1.31").state == "up_to_date"
+    assert up.check_for_update("1.31.0").state == "up_to_date"
+
+
+def test_gui_version_is_not_what_releases_are_compared_with():
+    # the old bug: the GUI version (2.0.0) was compared with v1.x release tags, so no release ever looked newer
+    assert not up.is_newer("v1.31", "2.0.0")
+    assert up.is_newer("v1.31", "1.3")
+
+
+def test_falls_back_to_public_feed_when_api_is_rate_limited(monkeypatch):
+    _fake_get(monkeypatch, api=up.UpdateError("GitHub is rate-limiting update checks right now."), atom=_atom("v1.3", "v1.31"))
+    r = up.check_for_update("1.3")
+    assert r.state == "available" and r.latest.tag == "v1.31"
+    assert r.latest.zip_url == f"https://github.com/{up.REPO}/archive/refs/tags/v1.31.zip"
+    assert "notes v1.31" in r.latest.notes
+
+
+def test_no_release_vs_unreachable(monkeypatch):
+    _fake_get(monkeypatch, api=[], atom=_atom())
+    assert up.check_for_update("1.0").state == "no_release"
+    _fake_get(monkeypatch, api=up.UpdateError("Couldn't reach GitHub."), atom=None)
+    with pytest.raises(up.UpdateError):
+        up.check_for_update("1.0")
+
+
+def test_pick_asset_prefers_windows_zip_and_skips_source():
+    assets = [("Source code (zip)", "u0"), ("notes.txt", "u1"), ("YT-Chrono-Archive-v1.31-windows.zip", "u2"), ("v1.3.zip", "u3")]
+    assert up.pick_asset(assets) == "u2"
+    assert up.pick_asset([("v1.3.zip", "u3")]) == "u3"
+    assert up.pick_asset([("notes.txt", "u1")]) is None
+
+
+def test_only_github_over_https_is_allowed():
+    for bad in ("http://github.com/x", "https://evil.example.com/x.zip", "https://github.com.evil.io/x"):
+        with pytest.raises(up.UpdateError):
+            up._check_url(bad)
+    up._check_url(f"https://github.com/{up.REPO}/releases/download/v1/x.zip")
+    up._check_url("https://release-assets.githubusercontent.com/abc")
+
+
+def _exe_zip(top="v1.31") -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(f"{top}/YT Chrono Archive.exe", b"MZ" + b"\0" * 1_100_000)
+        z.writestr(f"{top}/overrides.example.csv", "a,b\n")
+        z.writestr(f"{top}/secrets/readme.txt", "x")
+        z.writestr(f"{top}/yt_chrono_gui_settings.json", "{\"theme\":\"reset\"}")
+    return buf.getvalue()
+
+
+def test_frozen_update_swaps_exe_and_keeps_user_files(tmp_path, monkeypatch):
+    monkeypatch.setattr(up, "_download", _fake_download(_exe_zip()))
+    app = tmp_path / "app"
+    (app / "secrets").mkdir(parents=True)
+    exe = app / "My Renamed.exe"
+    exe.write_bytes(b"MZ-old")
+    (app / "yt_chrono_gui_settings.json").write_text("{\"theme\":\"mine\"}")
+    (app / "secrets" / "token_read.json").write_text("SECRET")
+    rel = up.ReleaseInfo(tag="v1.31", version="1.31", asset_url="https://github.com/x/releases/download/v1.31/a.zip")
+    out = up.apply_update(app, rel, frozen=True, exe_path=exe)
+    assert exe.read_bytes().startswith(b"MZ\0") and exe.stat().st_size > 1_000_000      # the new program is in place
+    assert (app / "My Renamed.exe.old").read_bytes() == b"MZ-old"                       # the running one is kept aside
+    assert not (app / "YT Chrono Archive.exe").exists()                                  # no stray second copy
+    assert (app / "yt_chrono_gui_settings.json").read_text() == "{\"theme\":\"mine\"}"
+    assert (app / "secrets" / "token_read.json").read_text() == "SECRET"
+    assert (app / "overrides.example.csv").exists() and not (app / "secrets" / "readme.txt").exists()
+    assert up.installed_version(app, "1.3") == "1.31" and out["version"] == "1.31"
+    up.cleanup_old_exe(exe)
+    assert not (app / "My Renamed.exe.old").exists()
+
+
+def test_frozen_update_rejects_a_non_exe(tmp_path, monkeypatch):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("v/YT Chrono Archive.exe", "not a program")
+    monkeypatch.setattr(up, "_download", _fake_download(buf.getvalue()))
+    app = tmp_path / "app"
+    app.mkdir()
+    exe = app / "a.exe"
+    exe.write_bytes(b"MZ-old")
+    rel = up.ReleaseInfo(tag="v2", version="2", asset_url="https://github.com/x/a.zip")
+    with pytest.raises(up.UpdateError):
+        up.apply_update(app, rel, frozen=True, exe_path=exe)
+    assert exe.read_bytes() == b"MZ-old"

@@ -1088,12 +1088,18 @@ class _AvatarLoader(QObject):
 
 
 class CreditsCard(QAbstractButton):
-    """"Built by @quonkies" with the profile picture from X. The picture is downloaded once in the background and
-    cached in data/; until it arrives (or if the computer is offline) a monogram is drawn. Nothing else is sent."""
+    """"Built by @quonkies" with the profile picture from X. The picture is fetched again at EVERY start (so a new
+    profile picture shows up right away) and cached in data/ only as the offline fallback; until it arrives, or if
+    the computer is offline, the cached picture (or a monogram) is drawn. Nothing else is sent."""
     HANDLE, URL = "quonkies", "https://x.com/quonkies"
-    AVATAR_URLS = ("https://unavatar.io/x/quonkies?fallback=false", "https://unavatar.io/twitter/quonkies?fallback=false")
+    # unavatar.io mirrors the live X profile picture. `ttl=1h` keeps its own cache short; the changing `t=` makes
+    # every launch ask for a fresh copy instead of an old cached one.
+    AVATAR_URLS = ("https://unavatar.io/x/quonkies?fallback=false&ttl=1h&t={t}",
+                   "https://unavatar.io/twitter/quonkies?fallback=false&ttl=1h&t={t}",
+                   "https://unavatar.io/x/quonkies?fallback=false",
+                   "https://unavatar.io/twitter/quonkies?fallback=false")
     CACHE = HERE / "data" / "avatar_quonkies.img"
-    MAX_AGE = 7 * 24 * 3600                                # refresh the picture once a week
+    ATTEMPTS = 3                                           # a flaky connection at start-up gets a few tries
 
     def __init__(self):
         super().__init__()
@@ -1103,19 +1109,42 @@ class CreditsCard(QAbstractButton):
         self.setToolTip("Open @quonkies on X")
         self.clicked.connect(lambda: open_url(self.URL))
         self.avatar: Optional[QPixmap] = None
+        self._cached: Optional[bytes] = None
         self.loader = _AvatarLoader()
         self.loader.loaded.connect(self._set_avatar)
         try:
             if self.CACHE.exists():
-                self._set_avatar(self.CACHE.read_bytes(), save=False)
+                self._cached = self.CACHE.read_bytes()
+                self._set_avatar(self._cached, save=False)        # shown instantly, replaced as soon as the fresh one lands
         except OSError:
             pass
+        threading.Thread(target=self._download, daemon=True).start()   # every start, not once a week
+
+    @staticmethod
+    def _is_image(data: bytes) -> bool:
+        return data[:8].startswith(b"\x89PNG") or data[:3] == b"\xff\xd8\xff" or data[:4] == b"RIFF" or data[:3] == b"GIF"
+
+    def _download(self) -> None:
+        import urllib.request
         try:
-            stale = (not self.CACHE.exists()) or time.time() - self.CACHE.stat().st_mtime > self.MAX_AGE
-        except OSError:
-            stale = True
-        if stale:
-            threading.Thread(target=self._download, daemon=True).start()
+            ctx = updater._ssl_context()                    # certifi bundle: works in the packaged .exe too
+        except Exception:
+            ctx = None
+        stamp = int(time.time() // 600)
+        for attempt in range(self.ATTEMPTS):
+            for url in self.AVATAR_URLS:
+                try:
+                    req = urllib.request.Request(url.format(t=stamp), headers={
+                        "User-Agent": f"{APP_NAME.replace(' ', '-')}/{GUI_VERSION}", "Accept": "image/*", "Cache-Control": "no-cache"})
+                    with urllib.request.urlopen(req, timeout=10, context=ctx) as resp:
+                        data = resp.read(3_000_000)
+                    if len(data) > 200 and self._is_image(data):
+                        if data != self._cached:            # unchanged picture: nothing to redraw or rewrite
+                            self.loader.loaded.emit(data)
+                        return
+                except Exception:                           # offline, blocked, handle missing: try the next source
+                    continue
+            time.sleep(2 + attempt * 3)
 
     def sizeHint(self) -> QSize:
         return QSize(236, 66)
@@ -1138,6 +1167,7 @@ class CreditsCard(QAbstractButton):
         if not pm.loadFromData(data) or pm.isNull():
             return
         self.avatar = pm.scaled(96, 96, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+        self._cached = data
         if save:
             try:
                 self.CACHE.parent.mkdir(parents=True, exist_ok=True)
@@ -2821,11 +2851,11 @@ from PySide6.QtWidgets import QLayout as QLayout_  # noqa: E402
 class HealthRow(QFrame):
     STATES = {"ok": ("check", "green"), "warn": ("warn", "amber"), "bad": ("warn", "red"), "idle": ("dot", "faint")}
 
-    def __init__(self, title: str):
+    def __init__(self, title: str, num: int = 0):
         super().__init__()
         self.setObjectName("cardflat")
         self.badge = IconBadge("dot", "faint", 34)
-        self.title = label(title)
+        self.title = label(f"{num}.  {title}" if num else title)
         self.title.setFont(ui_font(14, 650))
         self.detail = label("", "muted", wrap=True)
         self.actions = QHBoxLayout()
@@ -2855,12 +2885,75 @@ class _NetProbe(QObject):
     result = Signal(bool, str)
 
 
+class StepNumber(QWidget):
+    """Small numbered circle for the how-to list."""
+
+    def __init__(self, n: int):
+        super().__init__()
+        self.n = n
+        self.setFixedSize(26, 26)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(T("accent", 0.18))
+        p.drawEllipse(QRectF(self.rect()))
+        p.setPen(T("accent"))
+        p.setFont(ui_font(12, 650))
+        p.drawText(QRectF(self.rect()), Qt.AlignCenter, str(self.n))
+
+
+class SetupHero(QFrame):
+    """Top of the Setup page: where you are, how far to go, and ONE button for the next thing to do."""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("card")
+        self.badge = IconBadge("shield", "accent", 46)
+        self.title = label("", obj="h2")
+        self.sub = label("", "muted", wrap=True)
+        self.count = label("", "muted")
+        self.bar = SmoothProgress()
+        self.action = button("", "primary")
+        self._cb = None
+        self.action.clicked.connect(lambda: self._cb() if self._cb else None)
+        text = QVBoxLayout()
+        text.setSpacing(3)
+        text.addWidget(self.title)
+        text.addWidget(self.sub)
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        top.addWidget(self.badge, 0, Qt.AlignTop)
+        top.addLayout(text, 1)
+        top.addWidget(self.action, 0, Qt.AlignVCenter)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 20, 22, 18)
+        lay.setSpacing(12)
+        lay.addLayout(top)
+        lay.addWidget(self.bar)
+        lay.addWidget(self.count)
+
+    def show_state(self, key: str, icon: str, title: str, sub: str, frac: float, count: str, action: str = "", cb=None) -> None:
+        self.badge._icon, self.badge._key = icon, key
+        self.badge.update()
+        self.title.setText(title)
+        self.sub.setText(sub)
+        self.count.setText(count)
+        self.bar.set_value(frac)
+        self._cb = cb
+        self.action.setVisible(bool(action))
+        self.action.setText(action)
+
+
 class SetupPage(Page):
     def __init__(self, win):
         super().__init__(win)
-        self.r_py, self.r_pkg = HealthRow("Python"), HealthRow("Required packages")
-        self.r_client, self.r_read = HealthRow("Google OAuth client"), HealthRow("Sign-in \u00b7 read-only")
-        self.r_write, self.r_net = HealthRow("Sign-in \u00b7 write access"), HealthRow("Connection to Google")
+        self._probed = False
+        self.hero = SetupHero()
+        self.r_prog = HealthRow("This program")
+        self.r_client, self.r_read = HealthRow("Google credentials", 1), HealthRow("Sign in with Google", 2)
+        self.r_write, self.r_net = HealthRow("Write access  (optional, later)", 3), HealthRow("Connection to Google")
         imp = button("Import client_secret.json\u2026", "primary", "download")
         imp.clicked.connect(self._import)
         self.r_client.add_button(imp)
@@ -2875,28 +2968,51 @@ class SetupPage(Page):
         self.r_net.add_button(b)
         doctor = button("Run full check", "", "shield", "Runs the engine's own `doctor` command and shows it in the Console")
         doctor.clicked.connect(win.start_doctor)
-        guided = button("Guided setup", "primary", "play", "Step-by-step help with the Google credentials")
+        guided = button("Guided setup", "", "play", "Step-by-step help with the Google credentials")
         guided.clicked.connect(lambda: win.open_tour(0))
 
         steps = QVBoxLayout()
-        steps.setSpacing(8)
-        steps.addWidget(label("Get your free Google credentials (about 2 minutes, once)", obj="h2"))
-        for n, text in enumerate(("Create a Google Cloud project (free).", "Enable the YouTube Data API v3 for it.",
-                                  "OAuth consent screen \u2192 External; add yourself under Test users.",
-                                  "Credentials \u2192 Create credentials \u2192 OAuth client ID \u2192 Desktop app.",
-                                  "Download the JSON, then drop it on this window (or press Import).",
-                                  "Press Sign in. Google warns the app is unverified: Advanced \u2192 Go to your app."), 1):
-            steps.addWidget(label(f"{n}.  {text}", "muted", wrap=True))
-        links = hbox(button("Google Cloud Console", "", "external"), button("Enable the API", "", "external"), None, spacing=8)
+        steps.setSpacing(10)
+        steps.addLayout(hbox(label("How to get your free Google credentials", obj="h2"), None,
+                             label("about 2 minutes, once", "muted")))
+        for n, (head, text) in enumerate((
+                ("Create a Google Cloud project", "Free. Any name works."),
+                ("Enable the YouTube Data API v3", "Search for it in the API library and press Enable."),
+                ("Set up the consent screen", "Choose External, then add your own Google account under Test users."),
+                ("Create an OAuth client ID", "Credentials \u2192 Create credentials \u2192 OAuth client ID \u2192 Desktop app."),
+                ("Download the JSON file", "Drop it on this window, or press Import above."),
+                ("Sign in", "Google warns that the app is unverified: Advanced \u2192 Go to your app. That is expected."),
+        ), 1):
+            col = QVBoxLayout()
+            col.setSpacing(0)
+            t = label(head)
+            t.setFont(ui_font(13, 650))
+            col.addWidget(t)
+            col.addWidget(label(text, "muted", wrap=True))
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            row.addWidget(StepNumber(n), 0, Qt.AlignTop)
+            row.addLayout(col, 1)
+            steps.addLayout(row)
+        links = hbox(button("Open Google Cloud Console", "", "external"), button("Open the YouTube API page", "", "external"), None, spacing=8)
         links.itemAt(0).widget().clicked.connect(lambda: open_url("https://console.cloud.google.com/"))
         links.itemAt(1).widget().clicked.connect(lambda: open_url("https://console.cloud.google.com/apis/library/youtube.googleapis.com"))
+        steps.addSpacing(4)
         steps.addLayout(links)
+
         inner = QWidget()
         lay = QVBoxLayout(inner)
         lay.setContentsMargins(30, 26, 30, 30)
         lay.setSpacing(12)
-        lay.addLayout(self.header("Setup & health", "Everything the tool needs, checked live", guided, doctor))
-        for r in (self.r_py, self.r_pkg, self.r_client, self.r_read, self.r_write, self.r_net):
+        lay.addLayout(self.header("Setup", "Get ready in a couple of minutes, checked live", guided, doctor))
+        lay.addWidget(self.hero)
+        lay.addSpacing(6)
+        lay.addWidget(label("YOUR GOOGLE ACCOUNT", "section"))
+        for r in (self.r_client, self.r_read, self.r_write):
+            lay.addWidget(r)
+        lay.addSpacing(6)
+        lay.addWidget(label("CHECKS", "section"))
+        for r in (self.r_prog, self.r_net):
             lay.addWidget(r)
         lay.addSpacing(8)
         lay.addWidget(card(steps))
@@ -2906,7 +3022,7 @@ class SetupPage(Page):
         outer.addWidget(self.scrolling(inner))
         self.net = _NetProbe()
         self.net.result.connect(lambda ok, msg: self.r_net.set("ok" if ok else "warn", msg))
-        self.r_net.set("idle", "Not tested yet")
+        self.r_net.set("idle", "Checking\u2026")
 
     def probe(self) -> None:
         self.r_net.set("idle", "Testing\u2026")
@@ -2926,27 +3042,52 @@ class SetupPage(Page):
             self.win.import_client_secret(Path(path))
 
     def refresh(self, s: Snapshot) -> None:
-        py_ok = sys.version_info >= (3, 9)
-        self.r_py.set("ok" if py_ok else "bad", f"Python {sys.version.split()[0]}" + ("" if py_ok else "  (3.9 or newer is required)"))
+        py_ok = FROZEN or sys.version_info >= (3, 9)
         missing = []
         for pkg in ("google-api-python-client", "google-auth", "google-auth-oauthlib", "google-auth-httplib2"):
             try:
                 importlib.metadata.version(pkg)
             except importlib.metadata.PackageNotFoundError:
                 missing.append(pkg)
-        self.r_pkg.set("ok" if not missing else "bad", "Google API client libraries installed" if not missing else
-                       "Missing: " + ", ".join(missing) + "   \u2192   pip install -r requirements.txt")
+        prog_ok = py_ok and not missing
+        if prog_ok:
+            self.r_prog.set("ok", "Everything it needs is built in. Nothing to install." if FROZEN else
+                            f"Python {sys.version.split()[0]} and the Google libraries are installed")
+        elif not py_ok:
+            self.r_prog.set("bad", f"Python {sys.version.split()[0]} is too old (3.9 or newer is required)")
+        else:
+            self.r_prog.set("bad", "Missing: " + ", ".join(missing) + ("   \u2192   this build is incomplete; rebuild it with build\\build_exe.bat"
+                                                                      if FROZEN else "   \u2192   pip install -r requirements.txt"))
         if not s.client_ok:
-            self.r_client.set("bad", f"Not found: {s.st.client_secret}")
+            self.r_client.set("bad", f"Not added yet. Expected at {s.st.client_secret}")
         elif s.client_kind != "installed":
             self.r_client.set("warn", f"Found, but its type is '{s.client_kind}'. Expected a Desktop app client; re-download if sign-in fails.")
         else:
-            self.r_client.set("ok", f"Desktop app client found at {s.st.client_secret}")
+            self.r_client.set("ok", "Desktop app client found")
         self.r_read.set("ok" if s.token_read else "idle", "Signed in. Used for every dry run; it cannot change anything." if s.token_read
-                        else "Not signed in yet. Needs the client file first." if not s.client_ok else "Not signed in yet.")
+                        else "Needs the credentials file first." if not s.client_ok else "Not signed in yet. Press Sign in.")
         self.r_write.set("ok" if s.token_write else "idle", "Granted. Used only when you apply a plan." if s.token_write
                          else "Not needed until you apply a plan; Apply asks for it automatically.")
-        self.r_read.setEnabled(True)
+        done = int(bool(s.client_ok)) + int(bool(s.token_read))
+        if not prog_ok:
+            self.hero.show_state("red", "warn", "This program is incomplete", "A required part is missing. Run the full check for details.",
+                                 0.0, "Fix this first", "Run full check", self.win.start_doctor)
+        elif not s.client_ok:
+            self.hero.show_state("accent", "download", "Step 1 of 2: add your Google credentials",
+                                 "Download the OAuth client file from Google Cloud (guide below), then drop it on this window or import it here.",
+                                 done / 2, "0 of 2 steps done", "Import client_secret.json\u2026", self._import)
+        elif not s.token_read:
+            self.hero.show_state("accent", "key", "Step 2 of 2: sign in with Google",
+                                 "A browser window opens. If Google warns the app is unverified, choose Advanced \u2192 Go to your app. This sign-in is read-only.",
+                                 done / 2, "1 of 2 steps done", "Sign in", lambda: self.win.start_auth(False))
+        else:
+            self.hero.show_state("green", "check", "You're all set",
+                                 "Dry runs work now." + (" Write access is granted too." if s.token_write
+                                                         else " Write access is only requested later, when you apply a plan."),
+                                 1.0, "2 of 2 steps done", "Open dashboard", lambda: self.win.goto("dashboard"))
+        if not self._probed:                                # test the connection once, automatically
+            self._probed = True
+            self.probe()
 
     def retheme(self) -> None:
         for b_ in self.findChildren(QPushButton):
@@ -3435,6 +3576,8 @@ class UploadDialog(QDialog):
         self.retry = QCheckBox(f"Also retry the {s.up_failed} video(s) that failed earlier")
         self.retry.setVisible(bool(s.up_failed))
         lay.addWidget(self.retry)
+        self.same_titles = QCheckBox("Also send files whose title already exists on my channel (normally held back so nothing is uploaded twice)")
+        lay.addWidget(self.same_titles)
         note = label("Each file is moved into an \u201cuploaded\u201d folder inside your video folder as soon as YouTube has "
                      "accepted it, so you can keep it or delete it. Your channel needs full feature access (verified phone "
                      "number): without it YouTube\u2019s own daily upload limit is far lower than your cap and the run "
@@ -3457,7 +3600,8 @@ class UploadDialog(QDialog):
         lay.addLayout(hbox(None, cancel, self.go, spacing=10))
 
     def options(self) -> dict:
-        return dict(limit=1 if self.r_test.isChecked() else 0, retry=self.retry.isChecked())
+        return dict(limit=1 if self.r_test.isChecked() else 0, retry=self.retry.isChecked(),
+                    same_titles=self.same_titles.isChecked())
 
 
 class UploadPage(Page):
@@ -3971,7 +4115,9 @@ class UpdateWidget(QFrame):
         self.progressed.connect(lambda v: self.bar.setValue(int(v * 1000)))
 
     def current(self) -> str:
-        return updater.installed_version(HERE, GUI_VERSION)
+        # Releases are tagged with the engine version (v1.31), so that is what gets compared. (It used to compare the
+        # GUI version, 2.0.0, against v1.x tags, which made every release look older than the installed program.)
+        return updater.installed_version(HERE, str(engine.__version__))
 
     # ---- check
     def check(self, manual: bool = False) -> None:
@@ -4006,7 +4152,7 @@ class UpdateWidget(QFrame):
         if res.state == "available":
             self.status.set(f"Update available \u00b7 v{res.latest.version}", "accent2")
             self.status.show()
-            self.update_btn.setText(f"Update to v{res.latest.version}" if not FROZEN else "Open release page")
+            self.update_btn.setText(f"Update to v{res.latest.version}")
             self.update_btn.show()
         else:
             self.status.set("Up to date" if res.state == "up_to_date" else "No release published yet", "green")
@@ -4017,15 +4163,12 @@ class UpdateWidget(QFrame):
         res = self.result
         if self.busy or not res or res.state != "available":
             return
-        if FROZEN:                                                     # a packaged .exe can't replace itself
-            open_url(res.latest.page)
-            return
         if self.win.job and self.win.job.isRunning():
             self.win.toast("warn", "A command is running", "Wait for it to finish, then update.")
             return
         notes = (res.latest.notes or "").strip()
         msg = (f"Update from v{res.current} to v{res.latest.version}?\n\nYour settings, data and sign-in files are kept. "
-               f"Replaced files are backed up first.")
+               + ("The program is replaced by the new version and restarts." if FROZEN else "Replaced files are backed up first."))
         if notes:
             msg += "\n\nWhat's new:\n" + notes[:700] + ("\u2026" if len(notes) > 700 else "")
         if QMessageBox.question(self.win, "Update", msg) != QMessageBox.Yes:
@@ -4040,7 +4183,8 @@ class UpdateWidget(QFrame):
 
         def work() -> None:
             try:
-                out = updater.apply_update(HERE, rel, self.ua, progress=self.progressed.emit)
+                out = updater.apply_update(HERE, rel, self.ua, progress=self.progressed.emit, frozen=FROZEN,
+                                           exe_path=Path(sys.executable) if FROZEN else None)
                 self.installed.emit(out, "")
             except Exception as e:
                 self.installed.emit(None, str(e) if isinstance(e, updater.UpdateError) else "Update failed. Nothing was changed.")
@@ -4053,7 +4197,7 @@ class UpdateWidget(QFrame):
         if out is None:
             self.update_btn.setEnabled(True)
             self.update_btn.setText(f"Update to v{self.result.latest.version}")
-            self.win.toast("error", "Update failed", err)
+            self.win.toast("error", "Update failed", err, "Open release page", lambda: open_url(self.result.latest.page))
             return
         self.status.set(f"Updated to v{out['version']}", "green")
         self.update_btn.setEnabled(True)
@@ -4383,6 +4527,8 @@ class MainWindow(QMainWindow):
             argv += ["--limit", str(o["limit"])]
         if o["retry"]:
             argv.append("--retry-failed")
+        if o["same_titles"]:
+            argv.append("--allow-existing-titles")
         self.start_job("upload", "Upload \u00b7 " + ("1 test video" if o["limit"] else "full plan"), argv, True, o["limit"])
 
     def stop_job(self) -> None:
@@ -4540,7 +4686,33 @@ class MainWindow(QMainWindow):
         e.accept()
 
 
+def run_selftest(report_path: str) -> int:
+    """`YT Chrono Archive.exe --selftest <report.txt>`: offline proof that the packaged build is complete (all libraries,
+    API description files, certificates, Qt plugins). The windowed .exe has no console, so the result goes to a file."""
+    lines = [f"{APP_NAME} self-test  (frozen={FROZEN}, python {sys.version.split()[0]})"]
+    failed = 0
+    for name, ok, detail in engine.self_check():
+        failed += 0 if ok else 1
+        lines.append(f"[{'ok' if ok else 'FAIL'}] {name}: {detail}")
+    try:                                                    # Qt itself: create the app offscreen, load fonts and icon
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        load_fonts()
+        if app_icon().isNull():
+            raise RuntimeError("application icon not found in assets")
+        lines.append("[ok] Qt, fonts and icon")
+    except BaseException as exc:
+        failed += 1
+        lines.append(f"[FAIL] Qt, fonts and icon: {type(exc).__name__}: {exc}")
+    lines.append("RESULT: " + ("ALL OK" if not failed else f"{failed} CHECK(S) FAILED"))
+    Path(report_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    return 1 if failed else 0
+
+
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--selftest":
+        return run_selftest(sys.argv[2] if len(sys.argv) > 2 else str(HERE / "selftest-report.txt"))
     _hide_own_console()
     if os.name == "nt":
         try:
@@ -4548,6 +4720,8 @@ def main() -> int:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("yt-chrono-archive.gui")
         except Exception:
             pass
+    if FROZEN:
+        updater.cleanup_old_exe()                           # the previous .exe, renamed during the last self-update
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")

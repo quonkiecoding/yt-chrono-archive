@@ -19,7 +19,7 @@ channel, ordered by the date written in each video's **title** (`YYYY MM DD ...`
 
 ```bash
 pip install -r requirements.txt pytest
-python -m pytest tests                       # all 105 tests, offline, no credentials needed
+python -m pytest tests                       # all 114 tests, offline, no credentials needed
 python yt_chrono_archive.py doctor           # environment check
 python yt_chrono_archive_gui.py              # launch the GUI
 ```
@@ -41,7 +41,10 @@ python yt_chrono_archive_gui.py              # launch the GUI
 7. Never commit `secrets/`, `data/`, `client_secret*.json`, `token_*.json` or `yt_chrono_gui_settings.json`.
 8. The uploader must never upload a file twice and never delete a video file. Every attempt is counted against the
    daily cap *before* the API call, a finished file is recorded in `upload_state.json` and then *moved* (never
-   overwritten, never deleted) into `<folder>/uploaded/`. Only files listed in the approved `upload_plan.json`
+   overwritten, never deleted) into `<folder>/uploaded/`. Every attempt is journaled in `upload_state.json` (`inflight`) before the call. Before any file is sent, the channel is read
+   (read-only): an earlier attempt that did arrive (lost answer, Stop, crash) is adopted instead of re-sent, the last chunk
+   is never re-sent after a timeout without first checking the channel, and a file whose title is already on the channel
+   is held back unless `--allow-existing-titles`. Only files listed in the approved `upload_plan.json`
    (unchanged since the dry run) are uploaded. It stops cleanly on the daily cap, `uploadLimitExceeded`, quota
    errors and repeated failures. `selfDeclaredMadeForKids` is only sent when the user chose yes/no.
 

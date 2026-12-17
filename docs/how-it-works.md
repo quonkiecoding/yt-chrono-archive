@@ -50,7 +50,7 @@ locally and checked (right final order, nothing lost or duplicated) before the f
 All offline, using a fake YouTube API: no network, no credentials.
 
 ```bash
-python -m pytest tests          # 105 tests
+python -m pytest tests          # 108 tests
 ```
 
 | File | Covers |

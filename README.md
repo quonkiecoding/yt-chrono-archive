@@ -41,7 +41,7 @@ later and it is inserted in its correct place, not at the end.
   phone number), see [docs/usage.md](docs/usage.md#uploading-videos).
 - **Desktop app and CLI.** A PySide6 "Mission Control" GUI (dashboard, timeline, review, console, reports, guided
   Google setup) on top of the same engine the command line uses.
-- **Tested offline.** 105 tests run against a fake YouTube API: no network, no credentials.
+- **Tested offline.** 114 tests run against a fake YouTube API: no network, no credentials.
 - **Free and local.** Only Google's own YouTube Data API and your own sign-in. Nothing is hosted.
 
 ## Quick start
@@ -116,8 +116,7 @@ yt-chrono-archive/
 ├── photo_toolkit.py            optional file-tidying toolkit used by the GUI's Toolkit page
 ├── requirements.txt            Python dependencies
 ├── overrides.example.csv       example date overrides file
-├── create_shortcuts.bat        Windows Desktop / Start Menu shortcuts (calls create_shortcuts.ps1)
-├── create_shortcuts.ps1
+├── create_shortcuts.bat        starts build\create_shortcuts.bat (Desktop / Start Menu shortcuts)
 ├── tests/                      offline test suite (fake YouTube API)
 ├── assets/                     app icon and Inter font (SIL OFL)
 ├── docs/                       guides

@@ -91,6 +91,12 @@ without verification and higher once the phone number is verified. Do it first a
 Google Cloud project (since June 2026); the channel's own limit can be lower than that. When YouTube says the channel
 limit is reached the run stops cleanly, remembers it, and waits 24 hours (`--ignore-block` tries anyway).
 
+**Every video is uploaded once.** Before sending anything, the uploader reads your channel (read-only, about 1 quota unit
+per 50 videos). If an earlier attempt did reach YouTube but its answer was lost (timeout, server error, you pressed Stop,
+the PC crashed), the video is recognised and recorded instead of being sent again. A file whose title is already on your
+channel is held back and listed; if it really is a different video, use `--allow-existing-titles` (or tick the box in the
+Upload dialog). The app never deletes videos, so if you already have a duplicate, delete the extra copy in YouTube Studio.
+
 Stop reasons: `complete`, `limit` (your `--limit`), `daily_limit` (your cap), `channel_limit` (YouTube refused),
 `quota` (the Cloud project's upload quota), `failures` (3 files failed in a row; fix the cause, then
 `--retry-failed`). Uploading uses the same write sign-in as `apply` (`auth --write`).
