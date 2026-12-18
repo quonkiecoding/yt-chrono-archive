@@ -2,8 +2,9 @@
 
 Free, about 10 minutes. You only do this once.
 
-> **Using the desktop app?** You don't need to follow these steps by hand. On first launch a welcome tour has a button
-> for every Google page you need, finds the `client_secret` file you download, imports it, and starts the sign-in.
+> **Using the desktop app (or the .exe)?** You don't need to follow these steps by hand. The first time it starts it opens
+> a guided setup by itself: a button for every Google page you need, a drop zone for the `client_secret` file (it also
+> finds the file in your Downloads folder, or takes pasted text), and the sign-in. Every step is checked live.
 > Reopen it from **Setup → Guided setup** or **Settings → Replay welcome tour**.
 
 1. Install dependencies: `pip install -r requirements.txt`

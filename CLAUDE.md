@@ -19,7 +19,7 @@ channel, ordered by the date written in each video's **title** (`YYYY MM DD ...`
 
 ```bash
 pip install -r requirements.txt pytest
-python -m pytest tests                       # all 114 tests, offline, no credentials needed
+python -m pytest tests                       # all 134 tests, offline, no credentials needed
 python yt_chrono_archive.py doctor           # environment check
 python yt_chrono_archive_gui.py              # launch the GUI
 ```

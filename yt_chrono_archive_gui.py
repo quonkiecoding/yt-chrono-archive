@@ -50,7 +50,31 @@ FROZEN = bool(getattr(sys, "frozen", False))                            # True o
 # Normal run: the project folder (unchanged). Packaged .exe: the folder the .exe sits in, so settings, data and
 # secrets live next to it exactly as they do next to the .py files.
 HERE = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
-SETTINGS_FILE = HERE / "yt_chrono_gui_settings.json"
+
+
+def _pick_data_home() -> Path:
+    """Where settings, data and secrets live. Normally next to the program (the .py files or the .exe). If that folder
+    cannot be written (for example the .exe was put in Program Files), a per-user folder is used instead, because
+    otherwise the credentials could never be imported."""
+    if not FROZEN:
+        return HERE
+    try:
+        probe = HERE / ".ytca-write-test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+        return HERE
+    except OSError:
+        pass
+    try:
+        fallback = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "YT Chrono Archive"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+    except OSError:
+        return HERE
+
+
+DATA_HOME = _pick_data_home()
+SETTINGS_FILE = DATA_HOME / "yt_chrono_gui_settings.json"
 ICON_FILES = ("app_icon.ico", "app_icon.png")                           # in assets/ (bundled into the .exe)
 
 
@@ -161,7 +185,47 @@ if not FROZEN and not (HERE / "yt_chrono_archive.py").exists():
 import yt_chrono_archive as engine                                      # noqa: E402  (the unchanged engine)
 import yt_chrono_updater as updater                                    # noqa: E402  (release self-updater)
 
-os.chdir(HERE)                                                          # relative paths mean the project folder
+os.chdir(DATA_HOME)                                                     # relative paths mean the data folder (= project folder normally)
+
+
+# ----------------------------------------------------------------------------------------- error log + visible errors
+# The packaged .exe has no console, so an exception inside a button handler used to vanish without a trace. Now every
+# unexpected error goes to data/logs/gui-errors.log and the person sees a message instead of "nothing happens".
+_ERROR_BOX_OPEN = False
+
+
+def error_log_path() -> Path:
+    return DATA_HOME / "data" / "logs" / "gui-errors.log"
+
+
+def log_exception(exc_type, exc, tb) -> Path:
+    import traceback
+    path = error_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + f"  v{engine.__version__}  frozen={FROZEN}\n")
+            fh.write("".join(traceback.format_exception(exc_type, exc, tb)) + "\n")
+    except OSError:
+        pass
+    return path
+
+
+def _excepthook(exc_type, exc, tb) -> None:
+    global _ERROR_BOX_OPEN
+    if issubclass(exc_type, KeyboardInterrupt):
+        return
+    path = log_exception(exc_type, exc, tb)
+    if QApplication.instance() is None or _ERROR_BOX_OPEN:
+        return
+    _ERROR_BOX_OPEN = True
+    try:
+        box = QMessageBox(QMessageBox.Critical, APP_NAME, "Something unexpected went wrong.\n\nNothing on YouTube was changed. "
+                          f"The details were saved to:\n{path}", QMessageBox.Ok)
+        box.setDetailedText(f"{exc_type.__name__}: {exc}")
+        box.exec()
+    finally:
+        _ERROR_BOX_OPEN = False
 
 # ---------------------------------------------------------------------------------------------------- theme
 # Premium monochrome look: near-black surfaces, white buttons, San Francisco style type (see FONT_FAMILIES). Every colour is generated from four
@@ -1098,7 +1162,7 @@ class CreditsCard(QAbstractButton):
                    "https://unavatar.io/twitter/quonkies?fallback=false&ttl=1h&t={t}",
                    "https://unavatar.io/x/quonkies?fallback=false",
                    "https://unavatar.io/twitter/quonkies?fallback=false")
-    CACHE = HERE / "data" / "avatar_quonkies.img"
+    CACHE = DATA_HOME / "data" / "avatar_quonkies.img"
     ATTEMPTS = 3                                           # a flaky connection at start-up gets a few tries
 
     def __init__(self):
@@ -1371,11 +1435,11 @@ class Confetti(QWidget):
 
 
 # ===================================================================================== settings & project data
-DEFAULTS = dict(theme="dark", data_dir=str(HERE / "data"), secrets_dir=str(HERE / "secrets"),
+DEFAULTS = dict(theme="dark", data_dir=str(DATA_HOME / "data"), secrets_dir=str(DATA_HOME / "secrets"),
                 playlist_title=engine.DEFAULT_TITLE, playlist_privacy="private", use_playlist="", title_sort="natural",
                 only_privacy=["private", "unlisted", "public"], remove_duplicates=False, write_delay=0.5,
                 daily_quota=engine.DEFAULT_DAILY_QUOTA, open_browser=True, delimiter="comma", verbose=False,
-                confetti=True, onboarded=False,
+                confetti=True, onboarded=False, setup_skipped=False,
                 upload_folder="", upload_privacy="private", upload_kids="default", upload_batch=engine.UPLOAD_BATCH_SIZE,
                 upload_daily=engine.UPLOAD_DAILY_LIMIT, upload_pause=int(engine.UPLOAD_BATCH_PAUSE), upload_fix_dates=True,
                 **COLOR_DEFAULTS)
@@ -1417,12 +1481,14 @@ class Snapshot:
 
     def __init__(self, gs: GuiSettings):
         st = self.st = gs.engine_settings()
-        self.client_ok, self.client_kind = st.client_secret.exists(), ""
+        self.client_ok, self.client_kind, self.client_project = st.client_secret.exists(), "", ""
         if self.client_ok:
             try:
-                data = json.loads(st.client_secret.read_text(encoding="utf-8"))
+                data = json.loads(st.client_secret.read_text(encoding="utf-8-sig"))
                 self.client_kind = "installed" if "installed" in data else "web" if "web" in data else "unknown"
-            except (OSError, ValueError):
+                section = data.get("installed") or data.get("web") or {}
+                self.client_project = str(section.get("project_id", "")) if isinstance(section, dict) else ""
+            except (OSError, ValueError, AttributeError):
                 self.client_kind = "unreadable"
         self.token_read, self.token_write = st.token_read.exists(), st.token_write.exists()
         self.plan = self._json(st.plan)
@@ -2385,7 +2451,7 @@ class ConsolePage(Page):
         copy, clear, logf = button("Copy log", "ghost", "copy"), button("Clear", "ghost"), button("Open log file", "ghost", "folder")
         copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.view.toPlainText()))
         clear.clicked.connect(self.view.clear)
-        logf.clicked.connect(lambda: open_path(win.snap.st.data_dir / "logs" if win.snap else HERE / "data" / "logs"))
+        logf.clicked.connect(lambda: open_path(win.snap.st.data_dir / "logs" if win.snap else DATA_HOME / "data" / "logs"))
         lay = QVBoxLayout(self)
         lay.setContentsMargins(30, 26, 30, 22)
         lay.setSpacing(12)
@@ -2475,7 +2541,7 @@ class ReportsPage(Page):
         self.viewer.setFont(ui_font(13))
         self.hint = label("", "faint", wrap=True)
         folder = button("Open data folder", "", "folder")
-        folder.clicked.connect(lambda: open_path(win.snap.st.data_dir if win.snap else HERE / "data"))
+        folder.clicked.connect(lambda: open_path(win.snap.st.data_dir if win.snap else DATA_HOME / "data"))
         left = QVBoxLayout()
         left.addWidget(self.files, 1)
         left.addWidget(self.hint)
@@ -2832,7 +2898,7 @@ class SettingsPage(Page):
 
     def _reset(self) -> None:
         if QMessageBox.question(self, "Reset settings", "Reset every setting to its default?") == QMessageBox.Yes:
-            keep = {k: self.win.gs[k] for k in ("theme", "onboarded", *COLOR_DEFAULTS)}
+            keep = {k: self.win.gs[k] for k in ("theme", "onboarded", "setup_skipped", *COLOR_DEFAULTS)}
             self.win.gs.clear()
             self.win.gs.update(DEFAULTS, **keep)
             self.load_from(self.win.gs)
@@ -2957,6 +3023,12 @@ class SetupPage(Page):
         imp = button("Import client_secret.json\u2026", "primary", "download")
         imp.clicked.connect(self._import)
         self.r_client.add_button(imp)
+        paste = button("Paste", "", "copy", "Paste the text of the client_secret file from the clipboard")
+        paste.clicked.connect(win.paste_client_secret)
+        self.r_client.add_button(paste)
+        folder = button("", "ghost", "folder", "Open the credentials folder")
+        folder.clicked.connect(lambda: open_path(win.snap.st.secrets_dir) if win.snap else None)
+        self.r_client.add_button(folder)
         b = button("Sign in", "", "key")
         b.clicked.connect(lambda: win.start_auth(False))
         self.r_read.add_button(b)
@@ -3063,7 +3135,7 @@ class SetupPage(Page):
         elif s.client_kind != "installed":
             self.r_client.set("warn", f"Found, but its type is '{s.client_kind}'. Expected a Desktop app client; re-download if sign-in fails.")
         else:
-            self.r_client.set("ok", "Desktop app client found")
+            self.r_client.set("ok", "Desktop app client found" + (f"  \u00b7  project {s.client_project}" if s.client_project else ""))
         self.r_read.set("ok" if s.token_read else "idle", "Signed in. Used for every dry run; it cannot change anything." if s.token_read
                         else "Needs the credentials file first." if not s.client_ok else "Not signed in yet. Press Sign in.")
         self.r_write.set("ok" if s.token_write else "idle", "Granted. Used only when you apply a plan." if s.token_write
@@ -3163,6 +3235,64 @@ class SmoothProgress(QWidget):
             p.drawRoundedRect(QRectF(0, 0, max(w, 6.0), r.height()), 3, 3)
 
 
+class DropZone(QFrame):
+    """A big, obvious target for the credentials file: click to browse, or drop the file anywhere on the window."""
+    clicked = Signal()
+
+    def __init__(self, title: str, sub: str):
+        super().__init__()
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+        self.setFixedHeight(92)
+        self._hover, self._ok = False, False
+        self.badge = IconBadge("download", "accent", 42)
+        self.title = label(title)
+        self.title.setFont(ui_font(14, 650))
+        self.sub = label(sub, "muted", wrap=True)
+        text = QVBoxLayout()
+        text.setSpacing(2)
+        text.addStretch(1)
+        text.addWidget(self.title)
+        text.addWidget(self.sub)
+        text.addStretch(1)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(20, 12, 20, 12)
+        lay.setSpacing(16)
+        lay.addWidget(self.badge)
+        lay.addLayout(text, 1)
+
+    def set_state(self, ok: bool, title: str, sub: str) -> None:
+        self._ok = ok
+        self.badge._icon, self.badge._key = ("check", "green") if ok else ("download", "accent")
+        self.badge.update()
+        self.title.setText(title)
+        self.sub.setText(sub)
+        self.update()
+
+    def enterEvent(self, e) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        key = "green" if self._ok else "accent"
+        p.setBrush(T(key, 0.14 if self._hover else 0.07))
+        p.setPen(QPen(T(key, 0.9 if self._hover else 0.55), 1.5, Qt.SolidLine if self._ok else Qt.DashLine))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 14, 14)
+
+
 class Tour(QWidget):
     """Welcome tour shown on first launch (and from Setup > Guided setup). It sits on top of the window, walks the
     user through the Google credentials with a button for every browser step, finds the downloaded client file by
@@ -3175,7 +3305,7 @@ class Tour(QWidget):
 
     def __init__(self, win, start: int = 0):
         super().__init__(win)
-        self.win, self.i, self._found = win, 0, None
+        self.win, self.i, self._found, self._signin_started = win, 0, None, False
         self._t0 = time.time() - 600                          # a file downloaded in the last 10 minutes still counts
         self.setFocusPolicy(Qt.StrongFocus)
         self.n = len(self.TITLES)
@@ -3199,7 +3329,8 @@ class Tour(QWidget):
         lay = QVBoxLayout(self.card)
         lay.setContentsMargins(34, 26, 34, 26)
         lay.setSpacing(16)
-        lay.addLayout(hbox(self.kicker, None, self.skip))
+        self.dots = StepDots(self.n)
+        lay.addLayout(hbox(self.kicker, None, self.dots, self.skip, spacing=14))
         lay.addLayout(hbox(self.bar, self.pct, spacing=12))
         lay.addWidget(self.stack)
         lay.addSpacing(4)
@@ -3280,9 +3411,13 @@ class Tour(QWidget):
         pts = self._list("Every scan is a dry run. It only reads your channel and never changes anything.",
                          "Nothing is written to YouTube until you review the plan and approve it.",
                          "Your Google login stays on this computer, in the credentials folder.")
+        have = button("I already have my client_secret.json", "ghost", "download", "Skip ahead to the credentials step")
+        have.clicked.connect(lambda: self.go(3))
+        need = label("You need: a Google account that owns the channel, and about five minutes.", "faint", wrap=True)
         return self._page("Welcome to Chrono Archive",
                           "This app puts your YouTube uploads into one playlist, oldest to newest. "
-                          "Setup takes about five minutes, once, and this guide opens every page you need.", pts)
+                          "Setup happens once, and this guide opens every page you need and checks each step for you.", pts, need,
+                          hbox(have, None))
 
     def _p_project(self) -> QWidget:
         return self._page("Create a free Google project",
@@ -3313,15 +3448,16 @@ class Tour(QWidget):
         fl.addWidget(self.found_lbl, 1)
         fl.addWidget(self.found_btn)
         self.found_box.hide()
-        choose = button("Choose file\u2026", "", "folder")
-        choose.clicked.connect(lambda: self.win.pages["setup"]._import())
+        self.drop = DropZone("Drop client_secret.json here", "or click to choose it. It is also picked up automatically from Downloads.")
+        self.drop.clicked.connect(lambda: self.win.pages["setup"]._import())
+        paste = button("Paste from clipboard", "", "copy", "If you opened the file, copy its text and paste it here")
+        paste.clicked.connect(self.win.paste_client_secret)
         return self._page("Get your credentials file",
-                          "The last Google step. We will pick the file up for you the moment it lands in Downloads.",
+                          "The last Google step. Download the file and we take it from there.",
                           self._list("Open Credentials, then Create credentials \u2192 OAuth client ID.",
                                      "Choose Desktop app as the type, press Create, then Download JSON."),
-                          hbox(self._link("Open Credentials", self.LINK_CREDS, True), choose, None, spacing=8),
-                          self.found_box, self.cred_row,
-                          label("You can also drop the file anywhere on this window.", "faint"))
+                          hbox(self._link("Open Credentials", self.LINK_CREDS, True), paste, None, spacing=8),
+                          self.drop, self.found_box, self.cred_row)
 
     def _p_signin(self) -> QWidget:
         self.sign_row = HealthRow("Google sign-in")
@@ -3341,12 +3477,17 @@ class Tour(QWidget):
     def _p_done(self) -> QWidget:
         self.scan_btn = button("Run my first scan", "primary", "sync")
         self.scan_btn.clicked.connect(self._scan)
+        later = button("Look around first", "ghost")
+        later.clicked.connect(lambda: self.finish(True))
+        ready = HealthRow("Everything is connected")
+        ready.set("ok", "Credentials added and signed in with read-only access.")
         return self._page("You are ready",
                           "Run a scan to see your whole channel sorted by date. It is read-only: nothing on YouTube changes.",
+                          ready,
                           self._list("Dashboard shows your progress and the daily quota.",
                                      "Review lets you fix videos that have no usable date.",
                                      "When the plan looks right, press Apply and approve it."),
-                          hbox(self.scan_btn, None))
+                          hbox(self.scan_btn, later, None, spacing=8))
 
     # ---- navigation
     def go(self, i: int) -> None:
@@ -3358,11 +3499,12 @@ class Tour(QWidget):
         self.fade.stop()
         self.fade.start()
         self._first = False
+        self.dots.set(self.i)
         self.kicker.setText(f"STEP {self.i + 1} OF {self.n}  \u00b7  {self.TITLES[self.i].upper()}")
         self.back.setVisible(self.i > 0)
         self.skip.setVisible(self.i < self.n - 1)
         last = self.i == self.n - 1
-        self.next.setText("Finish" if last else "I have done this" if self.i in (1, 2) else "Next")
+        self.next.setText("Finish" if last else "I have done this" if self.i in (1, 2) else "Get started" if self.i == 0 else "Next")
         if self.poll.isActive() != (self.i == 3):
             self.poll.start() if self.i == 3 else self.poll.stop()
         if self.i == 3:
@@ -3378,19 +3520,34 @@ class Tour(QWidget):
             return
         if self.i == 3:
             ok = s.client_ok
-            self.cred_row.set("ok" if ok else "idle", "Credentials found. Next: sign in." if ok else "Waiting for your download\u2026")
-            self.found_box.setVisible(bool(self._found) and not ok)
+            proj = f" for project {s.client_project}" if getattr(s, "client_project", "") else ""
+            self.cred_row.set("ok" if ok else "idle", f"Credentials found{proj}. Next: sign in." if ok else "Waiting for your download\u2026")
+            if ok:
+                self.drop.set_state(True, "Credentials added", f"Desktop app client{proj}. You can drop a different file to replace it.")
+            else:
+                self.drop.set_state(False, "Drop client_secret.json here", "or click to choose it. It is also picked up automatically from Downloads.")
+            show_found = bool(self._found) and not ok
+            self.found_box.setVisible(show_found)
+            self.drop.setVisible(not show_found)                # the found-file banner takes the drop zone's place
             self.next.setEnabled(ok)
             if ok:
                 QTimer.singleShot(800, lambda: self.i == 3 and self.go(4))
         elif self.i == 4:
             running = bool(self.win.job and self.win.job.isRunning())
+            if running:
+                self._signin_started = True
             self.sign_btn.setEnabled(s.client_ok and not running)
             self.sign_btn.setText("Waiting for Google\u2026" if running else "Sign in with Google")
-            self.sign_row.set("ok" if s.token_read else "idle",
-                              "Signed in. Read-only; it can never change anything." if s.token_read else
-                              "Finish approving in your browser, then return here." if running else
-                              "Not signed in yet." if s.client_ok else "Go back and add your credentials file first.")
+            if s.token_read:
+                self.sign_row.set("ok", "Signed in. Read-only; it can never change anything.")
+            elif running:
+                self.sign_row.set("idle", "Finish approving in your browser, then return here.")
+            elif not s.client_ok:
+                self.sign_row.set("idle", "Go back and add your credentials file first.")
+            elif self._signin_started:
+                self.sign_row.set("warn", "Sign-in did not finish. " + self._last_problem() + " Press the button to try again.")
+            else:
+                self.sign_row.set("idle", "Not signed in yet.")
             self.next.setEnabled(s.token_read)
             if s.token_read:
                 QTimer.singleShot(800, lambda: self.i == 4 and self.go(5))
@@ -3419,8 +3576,20 @@ class Tour(QWidget):
             self.win.import_client_secret(self._found)
 
     def _sign_in(self) -> None:
-        self.win.start_auth(False)
+        self._signin_started = True
+        self.win.start_auth(False, show_console=False)        # stay in the guide instead of jumping to the Console
         self.sync(self.win.snap)
+
+    def _last_problem(self) -> str:
+        """The most telling line the sign-in printed, so a failure is explained here and not only in the Console."""
+        try:
+            lines = [ln.strip() for ln in self.win.pages["console"].view.toPlainText().splitlines() if ln.strip()]
+        except Exception:
+            return ""
+        for ln in reversed(lines[-12:]):
+            if re.search(r"SETUP NEEDED|SIGN-IN PROBLEM|SOMETHING WENT WRONG|not a valid|FAILED|Error", ln):
+                return ln[:200]
+        return ""
 
     def _scan(self) -> None:
         self.finish(True)
@@ -3429,12 +3598,14 @@ class Tour(QWidget):
     def finish(self, done: bool) -> None:
         self.poll.stop()
         self.win.gs["onboarded"] = True
+        self.win.gs["setup_skipped"] = not done
         self.win.gs.save()
         self.win.tour = None
         self.hide()
         self.deleteLater()
         if not done:
-            self.win.toast("info", "Setup skipped", "Open Setup and press Guided setup whenever you want help.", "Open Setup", lambda: self.win.goto("setup"))
+            self.win.goto("setup")
+            self.win.toast("info", "Setup skipped", "Press Guided setup on this page whenever you want help.")
 
     # ---- look & input
     def paintEvent(self, _e) -> None:
@@ -4115,7 +4286,7 @@ class UpdateWidget(QFrame):
         self.progressed.connect(lambda v: self.bar.setValue(int(v * 1000)))
 
     def current(self) -> str:
-        # Releases are tagged with the engine version (v1.31), so that is what gets compared. (It used to compare the
+        # Releases are tagged with the engine version (v1.32), so that is what gets compared. (It used to compare the
         # GUI version, 2.0.0, against v1.x tags, which made every release look older than the installed program.)
         return updater.installed_version(HERE, str(engine.__version__))
 
@@ -4300,19 +4471,37 @@ class MainWindow(QMainWindow):
 
     # ---- first-run tour
     def _first_run(self) -> None:
-        s = self.snap
-        if self.gs["onboarded"]:
-            return
-        if s.client_ok and s.token_read:                       # already set up (e.g. copied settings): no tour
-            self.gs["onboarded"] = True
-            self.gs.save()
-            return
-        self.open_tour(4 if s.client_ok else 0)
+        """Opens the guided setup by itself whenever the program is not set up yet (fresh install, or credentials
+        missing). Only someone who pressed Skip is left alone, and the Dashboard still points at Setup."""
+        try:
+            s = self.snap
+            if s is None:
+                return
+            if s.client_ok and s.token_read:                   # already set up (e.g. copied settings): no tour
+                if not self.gs["onboarded"]:
+                    self.gs["onboarded"] = True
+                    self.gs.save()
+                return
+            if self.gs["onboarded"] and self.gs["setup_skipped"]:
+                return
+            self.open_tour(4 if s.client_ok else 0)
+        except Exception:                                       # never leave the person with a blank "nothing happens"
+            log_exception(*sys.exc_info())
+            self.goto("setup")
 
     def open_tour(self, start: int = 0) -> None:
         if self.tour is not None:
             return
-        self.tour = Tour(self, start)
+        try:
+            self.tour = Tour(self, start)
+        except Exception:
+            log_exception(*sys.exc_info())
+            for w in self.findChildren(Tour):
+                w.hide()
+                w.deleteLater()
+            self.tour = None
+            self.goto("setup")
+            self.toast("error", "The guided setup could not open", "Use the Setup page instead. Details: " + str(error_log_path()), ms=12000)
 
     # ---- theming / navigation / notifications
     def apply_theme(self) -> None:
@@ -4381,23 +4570,48 @@ class MainWindow(QMainWindow):
         self.refresh()
 
     # ---- file import / drag & drop
-    def import_client_secret(self, src: Path) -> None:
+    def import_client_secret(self, src: Path) -> bool:
         try:
-            data = json.loads(src.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            self.toast("error", "That file isn't valid JSON", str(src.name))
-            return
-        if "installed" not in data:
-            if QMessageBox.question(self, "Unexpected file type", "This doesn't look like a 'Desktop app' OAuth client "
-                                    "(no \"installed\" section). Import it anyway?") != QMessageBox.Yes:
-                return
-        dest = self.snap.st.client_secret
-        if dest.exists() and QMessageBox.question(self, "Replace credentials", f"Replace the existing\n{dest}\n?") != QMessageBox.Yes:
-            return
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, dest)
+            text = src.read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as exc:
+            QMessageBox.warning(self, "Could not read that file", f"{src.name}\n\n{exc}")
+            return False
+        return self.import_client_secret_text(text, src.name)
+
+    def import_client_secret_text(self, text: str, origin: str = "clipboard") -> bool:
+        """Checks the downloaded credentials, stores them in the credentials folder and tells the person what happened.
+        Every failure is shown; nothing here can fail silently any more."""
+        info = engine.inspect_client_secret(text)
+        if not info.ok:
+            QMessageBox.warning(self, "That is not the right file", f"{origin}\n\n{info.problem}")
+            return False
+        dest = self.snap.st.client_secret if self.snap else self.gs.engine_settings().client_secret
+        if dest.exists():
+            try:
+                same = dest.read_text(encoding="utf-8-sig").strip() == text.strip()
+            except OSError:
+                same = False
+            if not same and QMessageBox.question(self, "Replace credentials", "Credentials are already installed. Replace them with "
+                                                 "this file?\n(You will have to sign in again.)") != QMessageBox.Yes:
+                return False
+        try:
+            engine.install_client_secret(text, dest)
+        except (OSError, engine.SetupError) as exc:
+            QMessageBox.critical(self, "Could not save the credentials",
+                                 f"The file is fine, but it could not be saved to:\n{dest.parent}\n\n{exc}\n\n"
+                                 "Pick another credentials folder in Settings, or copy the file there yourself.")
+            return False
         self.refresh()
-        self.toast("success", "Credentials imported", "Next: sign in from the Setup page.", "Go to Setup", lambda: self.goto("setup"))
+        where = f"Project {info.project}. " if info.project else ""
+        self.toast("success", "Credentials imported", where + "Next: sign in with Google.", "Go to Setup", lambda: self.goto("setup"))
+        return True
+
+    def paste_client_secret(self) -> None:
+        text = QGuiApplication.clipboard().text()
+        if not text.strip():
+            self.toast("info", "The clipboard is empty", "Open the downloaded client_secret file, copy all of its text, then try again.")
+            return
+        self.import_client_secret_text(text, "text from the clipboard")
 
     def dragEnterEvent(self, e) -> None:
         if e.mimeData().hasUrls() and any(u.toLocalFile().lower().endswith(".json") for u in e.mimeData().urls()):
@@ -4454,9 +4668,9 @@ class MainWindow(QMainWindow):
     def start_doctor(self) -> None:
         self.start_job("doctor", "Health check", ["doctor"] + self._common())
 
-    def start_auth(self, write: bool) -> None:
+    def start_auth(self, write: bool, show_console: bool = True) -> None:
         self.start_job("auth", "Sign in \u00b7 " + ("write access" if write else "read-only"),
-                       ["auth"] + (["--write"] if write else []) + self._common() + self._browser())
+                       ["auth"] + (["--write"] if write else []) + self._common() + self._browser(), show_console=show_console)
 
     def start_sync(self) -> None:
         if self.snap and not self.snap.client_ok:
@@ -4686,6 +4900,38 @@ class MainWindow(QMainWindow):
         e.accept()
 
 
+def _selftest_first_run() -> str:
+    """Builds the real main window on an empty temporary folder, checks that the guided setup opens by itself, imports a
+    sample client_secret.json the way a person would, and checks that the program then sees it. Nothing touches the
+    network or the real settings."""
+    import tempfile
+    sample = json.dumps({"installed": {"client_id": "x.apps.googleusercontent.com", "project_id": "selftest",
+                                       "client_secret": "x", "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                                       "token_uri": "https://oauth2.googleapis.com/token", "redirect_uris": ["http://localhost"]}})
+    CreditsCard._download = lambda self: None               # no avatar download
+    UpdateWidget.check = lambda self, *a, **k: None         # no update check
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        gs = GuiSettings(tmp / "settings.json")
+        gs.update(data_dir=str(tmp / "data"), secrets_dir=str(tmp / "secrets"), onboarded=False, setup_skipped=False)
+        win = MainWindow(gs)
+        win.show()
+        QApplication.processEvents()
+        win._first_run()                                    # what the program does 0.3 s after it starts
+        if win.tour is None:
+            raise RuntimeError("the guided setup did not open on a fresh install")
+        if not win.import_client_secret_text(sample, "self-test"):
+            raise RuntimeError("client_secret import was refused")
+        if not (tmp / "secrets" / "client_secret.json").is_file() or not win.snap.client_ok:
+            raise RuntimeError("client_secret was imported but not found afterwards")
+        win.tour.finish(True)
+        win.job = None
+        win.hide()
+        win.deleteLater()
+        QApplication.processEvents()
+    return "main window, guided setup and client_secret import"
+
+
 def run_selftest(report_path: str) -> int:
     """`YT Chrono Archive.exe --selftest <report.txt>`: offline proof that the packaged build is complete (all libraries,
     API description files, certificates, Qt plugins). The windowed .exe has no console, so the result goes to a file."""
@@ -4704,6 +4950,13 @@ def run_selftest(report_path: str) -> int:
     except BaseException as exc:
         failed += 1
         lines.append(f"[FAIL] Qt, fonts and icon: {type(exc).__name__}: {exc}")
+    try:                                                    # the window, the first-run guide and the credentials import
+        lines.append("[ok] " + _selftest_first_run())
+    except BaseException as exc:
+        failed += 1
+        import traceback
+        lines.append(f"[FAIL] first-run guide and client_secret import: {type(exc).__name__}: {exc}")
+        lines.append(traceback.format_exc(limit=4).strip())
     lines.append("RESULT: " + ("ALL OK" if not failed else f"{failed} CHECK(S) FAILED"))
     Path(report_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
@@ -4723,6 +4976,7 @@ def main() -> int:
     if FROZEN:
         updater.cleanup_old_exe()                           # the previous .exe, renamed during the last self-update
     app = QApplication(sys.argv)
+    sys.excepthook = _excepthook                            # a failure in a button handler is logged and shown, never silent
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     load_fonts()

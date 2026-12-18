@@ -41,7 +41,7 @@ later and it is inserted in its correct place, not at the end.
   phone number), see [docs/usage.md](docs/usage.md#uploading-videos).
 - **Desktop app and CLI.** A PySide6 "Mission Control" GUI (dashboard, timeline, review, console, reports, guided
   Google setup) on top of the same engine the command line uses.
-- **Tested offline.** 114 tests run against a fake YouTube API: no network, no credentials.
+- **Tested offline.** 134 tests run against a fake YouTube API: no network, no credentials.
 - **Free and local.** Only Google's own YouTube Data API and your own sign-in. Nothing is hosted.
 
 ## Quick start

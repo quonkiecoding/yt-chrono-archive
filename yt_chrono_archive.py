@@ -63,7 +63,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Optional
 
-__version__ = "1.31"
+__version__ = "1.32"
 APP = "yt-chrono-archive"
 
 DEFAULT_TITLE = "Chronological Archive"
@@ -986,6 +986,61 @@ def setup_help(client_file: Path) -> str:
         "project: click Advanced -> Go to <your app>. More detail in README.md.")
 
 
+@dataclasses.dataclass(frozen=True)
+class ClientFile:
+    """What a downloaded Google OAuth file turned out to be. `ok` means it can be used for sign-in as it is."""
+    ok: bool
+    kind: str = "unknown"          # installed (Desktop app) | web | service_account | token | unknown | invalid
+    project: str = ""
+    problem: str = ""              # plain-language explanation when not ok (never contains the secret itself)
+
+
+def inspect_client_secret(text: str) -> ClientFile:
+    """Looks at the text of a downloaded client_secret.json and says whether sign-in can use it. Offline, no secrets
+    are returned or logged. Used by the desktop app's import and by the packaged-build self-test."""
+    try:
+        data = json.loads((text or "").lstrip("\ufeff"))
+    except ValueError:
+        return ClientFile(False, "invalid", problem="That file is not valid JSON. Download it again from Google Cloud "
+                          "(Credentials -> your OAuth client -> Download JSON).")
+    if not isinstance(data, dict):
+        return ClientFile(False, "invalid", problem="That file does not look like a Google OAuth client file.")
+    if data.get("type") == "service_account":
+        return ClientFile(False, "service_account", str(data.get("project_id") or ""),
+                          "That is a service-account key. YouTube sign-in needs an OAuth client of type 'Desktop app' "
+                          "(Credentials -> Create credentials -> OAuth client ID -> Desktop app).")
+    if "refresh_token" in data and "installed" not in data and "web" not in data:
+        return ClientFile(False, "token", problem="That is a saved sign-in (token) file, not the client file. "
+                          "You need the one called client_secret_....json from Google Cloud.")
+    kind = "installed" if "installed" in data else "web" if "web" in data else ""
+    section = data.get(kind) if kind else None
+    if not isinstance(section, dict):
+        return ClientFile(False, "unknown", problem="That file has no 'installed' section, so it is not a Desktop app "
+                          "OAuth client. Create one under Credentials -> OAuth client ID -> Desktop app and download its JSON.")
+    project = str(section.get("project_id") or "")
+    if kind == "web":
+        return ClientFile(False, "web", project, "That is a 'Web application' client. Sign-in only works with the "
+                          "'Desktop app' type. Create a new OAuth client ID, choose Desktop app, and download that JSON.")
+    if not section.get("client_id") or not section.get("client_secret"):
+        return ClientFile(False, "installed", project, "The file is missing its client_id or client_secret. Download it "
+                          "again from Google Cloud (the download button on your OAuth client).")
+    return ClientFile(True, "installed", project)
+
+
+def install_client_secret(text: str, dest: Path) -> ClientFile:
+    """Validates `text` and stores it as `dest` (owner-only permissions, atomic). Raises SetupError when the text is
+    unusable and OSError when the folder cannot be written; the caller shows either to the person."""
+    info = inspect_client_secret(text)
+    if not info.ok:
+        raise SetupError(info.problem)
+    atomic_write(Path(dest), (text or "").lstrip("\ufeff").strip() + "\n", private=True)
+    try:
+        os.chmod(Path(dest).parent, 0o700)
+    except OSError:
+        pass
+    return info
+
+
 def save_token(path: Path, creds) -> None:
     atomic_write(path, creds.to_json(), private=True)         # created with owner-only permissions
     try:
@@ -1062,9 +1117,23 @@ def self_check() -> list:
             raise RuntimeError("sign-in URL could not be built")
         return "sign-in URL builds"
 
+    def client_file():
+        import tempfile
+        from google_auth_oauthlib.flow import InstalledAppFlow
+        sample = json.dumps({"installed": {"client_id": "x.apps.googleusercontent.com", "project_id": "selftest",
+                                           "client_secret": "x", "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                                           "token_uri": "https://oauth2.googleapis.com/token",
+                                           "redirect_uris": ["http://localhost"]}})
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "secrets" / "client_secret.json"
+            install_client_secret(sample, dest)
+            InstalledAppFlow.from_client_secrets_file(str(dest), [SCOPE_READ])
+        return "client_secret.json imports and loads"
+
     check("sign-in and API libraries import", imports)
     check("YouTube API client", api_client)
     check("sign-in flow", oauth_flow)
+    check("client_secret.json import", client_file)
     check("HTTPS certificates", certs)
     check("package metadata", metadata)
     check("timezone data", timezones)
