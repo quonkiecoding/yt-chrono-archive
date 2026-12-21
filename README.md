@@ -4,8 +4,7 @@
 
 # YT Chrono Archive
 
-**Keep one private YouTube playlist with every video on your channel, in the order of the date written in each title.**
-Not the upload date. And it stays correct as you keep uploading.
+**Keep one private YouTube playlist with every video on your PC, in the order of the date written in each title. Not the upload date. And it stays free as you keep uploading.**
 
 [![CI](https://github.com/quonkiecoding/yt-chrono-archive/actions/workflows/ci.yml/badge.svg)](https://github.com/quonkiecoding/yt-chrono-archive/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
